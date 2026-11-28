@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.env
+port5059_runtime_config.json
+live_journal_port5059.json
+l2_1m_history.jsonl
+live_journal_port5059.html
+data/
+*.parquet
