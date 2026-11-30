@@ -473,6 +473,26 @@
     }
 
     .table-wrap { overflow-x: auto; }
+    .accounts-table th,
+    .accounts-table td {
+      padding: 8px 8px;
+      font-size: 11.5px;
+    }
+    .accounts-table th.sticky-actions-col,
+    .accounts-table td.sticky-actions-col {
+      position: sticky;
+      right: 0;
+      z-index: 2;
+      background: #0a1020;
+      box-shadow: -10px 0 16px rgba(2, 6, 23, 0.82);
+    }
+    .accounts-table th.sticky-actions-col {
+      z-index: 3;
+      background: #0c1428;
+    }
+    .accounts-table tr.viewing-acct-row td.sticky-actions-col {
+      background: #0d2236;
+    }
 
     table {
       width: 100%;
@@ -2467,7 +2487,7 @@
         const pairLevOverrides = PAIRS.filter(s => pcfg[s] && Number(pcfg[s].leverage || 0) > 0)
           .map(s => `${PAIR_META[s].short}:${Number(pcfg[s].leverage)}x`).join(' ');
         const levCellHtml = (a.broker_type === 'DELTA')
-          ? `<div style="display:flex; align-items:center; gap:4px; flex-wrap:wrap;">
+          ? `<div style="display:flex; align-items:center; gap:4px; flex-wrap:nowrap;">
                <span class="tag-pill gold">&#9889; ${curLev}x</span>
                <button type="button" class="btn btn-xs ${curLev === 50 ? 'btn-gold' : ''}" onclick="quickSetAccountLeverage('${escHtml(a.id)}', 50)" title="Set ${escHtml(a.label)} to 50x">50x</button>
                <button type="button" class="btn btn-xs ${curLev === 100 ? 'btn-gold' : ''}" onclick="quickSetAccountLeverage('${escHtml(a.id)}', 100)" title="Set ${escHtml(a.label)} to 100x">100x</button>
@@ -2476,21 +2496,23 @@
           : `<span class="text-muted">${curLev ? `${curLev}x` : '--'}</span>`;
 
         return `
-          <tr style="${isViewing ? 'background:rgba(6,182,212,0.10);' : ''}">
+          <tr class="${isViewing ? 'viewing-acct-row' : ''}" style="${isViewing ? 'background:rgba(6,182,212,0.10);' : ''}">
             <td>${brokerBadgeHtml(a.broker_type || 'DELTA')}${extraBadge}</td>
             <td style="font-weight:700; color:#fff;">${escHtml(a.label)} <span class="text-dim" style="font-weight:400;">(${escHtml(a.masked_key || 'API')})</span></td>
             <td>${(a.is_default && a.broker_type === 'DELTA') ? '<span class="tag-pill gold">PUBLIC DELTA</span>' : '<span class="tag-pill">ADMIN ONLY</span>'}</td>
             <td><span class="tag-pill ${a.mode === 'LIVE' ? 'green' : a.mode === 'PAPER' ? 'cyan' : 'rose'}">${escHtml(a.mode)}</span></td>
             <td>${levCellHtml}</td>
             <td>${sizingText}</td>
-            <td style="max-width:220px; overflow:hidden; text-overflow:ellipsis;">${escHtml(pairsSummary || 'NONE')}</td>
+            <td style="max-width:165px; overflow:hidden; text-overflow:ellipsis;" title="${escHtml(pairsSummary || 'NONE')}">${escHtml(pairsSummary || 'NONE')}</td>
             <td>${fmtUsd(a.wallet_balance_usd, false)}</td>
             <td class="${todayNet >= 0 ? 'text-emerald' : 'text-rose'}">${fmtUsd(todayNet)}</td>
             <td class="${totalNet >= 0 ? 'text-emerald' : 'text-rose'}" style="font-weight:700;">${fmtUsd(totalNet)} <span class="text-muted" style="font-weight:400;">(${tradeCnt}T)</span></td>
-            <td style="display:flex; gap:5px; flex-wrap:wrap;">
-              <button class="btn ${isViewing ? 'btn-cyan' : 'btn-emerald'} btn-sm" onclick="viewAccountDashboard('${escHtml(a.id)}')">${isViewing ? 'Viewing' : 'View Full Data'}</button>
-              <button class="btn btn-sm" onclick="openAccountModal('${escHtml(a.id)}')">Edit</button>
-              <button class="btn btn-rose btn-sm" onclick="deleteAccount('${escHtml(a.id)}', '${escHtml(a.label)}')">Remove</button>
+            <td class="sticky-actions-col">
+              <div style="display:flex; gap:5px; flex-wrap:nowrap;">
+                <button class="btn ${isViewing ? 'btn-cyan' : 'btn-emerald'} btn-sm" onclick="viewAccountDashboard('${escHtml(a.id)}')">${isViewing ? 'Viewing' : 'View Full Data'}</button>
+                <button class="btn btn-sm" onclick="openAccountModal('${escHtml(a.id)}')">Edit</button>
+                <button class="btn btn-rose btn-sm" onclick="deleteAccount('${escHtml(a.id)}', '${escHtml(a.label)}')">Remove</button>
+              </div>
             </td>
           </tr>
         `;
@@ -2503,7 +2525,7 @@
             <button class="btn btn-cyan btn-sm" onclick="openAccountModal()">+ Add Broker / Webhook Account</button>
           </div>
           <div class="table-wrap">
-            <table>
+            <table class="accounts-table">
               <thead>
                 <tr>
                   <th>Broker</th>
@@ -2516,7 +2538,7 @@
                   <th>Balance</th>
                   <th>Today Net</th>
                   <th>Total Net</th>
-                  <th>Actions</th>
+                  <th class="sticky-actions-col">Actions</th>
                 </tr>
               </thead>
               <tbody>${rows || '<tr><td colspan="11" style="text-align:center; padding:20px;">No accounts configured yet.</td></tr>'}</tbody>
