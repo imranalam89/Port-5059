@@ -1085,6 +1085,15 @@ class MultiBrokerAccountClient:
                     }
         return out
 
+    def _delta_cid(self, symbol: str, kind: str) -> str:
+        short = PAIR_SPECS.get(symbol, {}).get("short", symbol[:4])
+        return f"p59_{kind}_{short}_{secrets.token_hex(5)}"[:32]
+
+    def _audit_delta_log(self, action: str, symbol: str, qty: float, ok: bool, code: int, msg: str):
+        hub = globals().get("HUB")
+        if hub is not None:
+            hub.record_dispatch_log(self, action, symbol, qty, ok, code, msg)
+
     def place_market_order(self, symbol: str, direction: str, lots: Any, ref_price: float, reduce_only: bool = False) -> Dict[str, Any]:
         side = "buy" if direction == "LONG" else "sell"
         if reduce_only:
@@ -1096,6 +1105,7 @@ class MultiBrokerAccountClient:
                 "size": int(round(float(lots))),
                 "side": side,
                 "order_type": "market_order",
+                "client_order_id": self._delta_cid(symbol, "cls" if reduce_only else "ent"),
             }
             if reduce_only:
                 payload["reduce_only"] = True
@@ -1136,6 +1146,7 @@ class MultiBrokerAccountClient:
             return None
         side = "sell" if direction == "LONG" else "buy"
         px_str = f"{round_symbol_tick(symbol, float(tp_price)):.2f}"
+        cid = self._delta_cid(symbol, "tp")
         res = self.request("POST", "/v2/orders", {
             "product_id": PAIR_SPECS[symbol]["product_id"],
             "product_symbol": symbol,
@@ -1145,9 +1156,13 @@ class MultiBrokerAccountClient:
             "limit_price": px_str,
             "post_only": True,
             "reduce_only": True,
+            "client_order_id": cid,
         }, tag=f"MAKER_TP_{symbol}")
         if res.get("success") and isinstance(res.get("result"), dict):
-            return res["result"].get("id")
+            oid = res["result"].get("id")
+            self._audit_delta_log("MAKER_TP", symbol, float(lots), True, 200, f"Placed TP @ ${px_str} (id={oid}, cid={cid})")
+            return oid
+        self._audit_delta_log("MAKER_TP", symbol, float(lots), False, 0, f"TP failed @ ${px_str}: {res.get('error', 'Unknown')}")
         return None
 
     def sync_exchange_sl(self, symbol: str, direction: str, lots: Any, sl_price: float, pos_state: Dict[str, Any]):
@@ -1179,25 +1194,45 @@ class MultiBrokerAccountClient:
             if upd.get("success"):
                 pos_state["exchange_sl_price"] = target_sl
                 pos_state["sl_order_lots"] = int_lots
+                self._audit_delta_log("SL_UPD", symbol, float(int_lots), True, 200, f"Moved SL -> ${sl_str} (id={pos_state['sl_order_id']})")
                 return
+            self._audit_delta_log("SL_UPD", symbol, float(int_lots), False, 0, f"SL_UPD failed @ ${sl_str}: {upd.get('error', 'Unknown')}")
             self.request("DELETE", "/v2/orders", {"id": pos_state["sl_order_id"], "product_id": pid}, tag=f"SL_DEL_{symbol}")
             pos_state["sl_order_id"] = None
 
-        place = self.request("POST", "/v2/orders", {
-            "product_id": pid,
-            "product_symbol": symbol,
-            "size": int_lots,
-            "side": side,
-            "order_type": "market_order",
-            "stop_order_type": "stop_loss_order",
-            "stop_price": sl_str,
-            "stop_trigger_method": "mark_price",
-            "reduce_only": True,
-        }, tag=f"SL_PLACE_{symbol}")
-        if place.get("success") and isinstance(place.get("result"), dict):
-            pos_state["sl_order_id"] = place["result"].get("id")
-            pos_state["exchange_sl_price"] = target_sl
-            pos_state["sl_order_lots"] = int_lots
+        place: Dict[str, Any] = {}
+        cid = ""
+        for attempt in range(2):
+            cid = self._delta_cid(symbol, "sl")
+            place = self.request("POST", "/v2/orders", {
+                "product_id": pid,
+                "product_symbol": symbol,
+                "size": int_lots,
+                "side": side,
+                "order_type": "market_order",
+                "stop_order_type": "stop_loss_order",
+                "stop_price": sl_str,
+                "stop_trigger_method": "mark_price",
+                "reduce_only": True,
+                "client_order_id": cid,
+            }, tag=f"SL_PLACE_{symbol}")
+            if place.get("success") and isinstance(place.get("result"), dict):
+                oid = place["result"].get("id")
+                pos_state["sl_order_id"] = oid
+                pos_state["exchange_sl_price"] = target_sl
+                pos_state["sl_order_lots"] = int_lots
+                self._audit_delta_log("SL_PLACE", symbol, float(int_lots), True, 200, f"Placed SL @ ${sl_str} (id={oid}, cid={cid})")
+                return
+            if attempt == 0:
+                time.sleep(0.15)
+        err_msg = str(place.get("error", "Unknown"))
+        self._audit_delta_log("SL_PLACE", symbol, float(int_lots), False, 0, f"SL_PLACE failed @ ${sl_str}: {err_msg}")
+        hub = globals().get("HUB")
+        if hub is not None:
+            hub.send_telegram_async(
+                f"⚠️ <b>EXCHANGE SL REJECTED ({symbol})</b>\nAccount: {self.label}\nTarget SL: <code>${sl_str}</code>\nError: {err_msg}",
+                kind="error",
+            )
 
     def cancel_known_bracket_orders(self, symbol: str, pos_state: Optional[Dict[str, Any]] = None):
         """Fast pre-close cancel of known SL/TP order IDs so reduce-only market close fires immediately."""
@@ -1214,17 +1249,35 @@ class MultiBrokerAccountClient:
         pos_state["exchange_sl_price"] = None
         pos_state["tp_order_ids"] = []
 
-    def sweep_residual_orders(self, symbol: str):
-        """Post-close sweep of any open/pending orders for this symbol on Delta Exchange."""
+    def sweep_residual_orders(self, symbol: str, sweep_ctx: str = "POST_CLOSE"):
+        """Cancels any open/pending orders for this symbol on Delta Exchange and logs any swept orders."""
         if self.broker_type != "DELTA" or not self.is_live_authenticated:
             return
         pid = PAIR_SPECS[symbol]["product_id"]
         open_res = self.request("GET", f"/v2/orders?product_id={pid}&states=open,pending", tag=f"SWEEP_GET_{symbol}")
-        if open_res.get("success"):
-            for o in open_res.get("result", []):
-                oid = o.get("id")
-                if oid:
-                    self.request("DELETE", "/v2/orders", {"id": oid, "product_id": pid}, tag=f"SWEEP_DEL_{symbol}")
+        if not open_res.get("success"):
+            self._audit_delta_log("SWEEP_ERR", symbol, 0.0, False, 0, f"[{sweep_ctx}] Failed listing orders: {open_res.get('error', 'Unknown')}")
+            return
+        orders = open_res.get("result") or []
+        if not orders:
+            return
+        swept_desc = []
+        del_fail = 0
+        for o in orders:
+            oid = o.get("id")
+            if not oid:
+                continue
+            dres = self.request("DELETE", "/v2/orders", {"id": oid, "product_id": pid}, tag=f"SWEEP_DEL_{symbol}")
+            ok_d = bool(dres.get("success"))
+            if not ok_d:
+                del_fail += 1
+            otype = o.get("stop_order_type") or o.get("order_type") or "order"
+            spx = o.get("stop_price") or o.get("limit_price") or ""
+            swept_desc.append(f"{oid}:{otype}@{spx}{'' if ok_d else '!'}")
+        self._audit_delta_log(
+            "SWEEP_DEL", symbol, float(len(swept_desc)), del_fail == 0, 200 if del_fail == 0 else 0,
+            f"[{sweep_ctx}] Swept {len(swept_desc)} order(s): {', '.join(swept_desc)}"
+        )
 
     def cancel_all_symbol_orders(self, symbol: str, pos_state: Optional[Dict[str, Any]] = None):
         """Zero-Ghost Cleanup: Cancels all resting TP & SL orders for this symbol on Delta Exchange."""
@@ -1237,8 +1290,8 @@ class MultiBrokerAccountClient:
         self.cancel_known_bracket_orders(symbol, pos_state)
         self.sweep_residual_orders(symbol)
 
-    def fetch_latest_fill(self, symbol: str, since_ts: int) -> Optional[Dict[str, Any]]:
-        """Query /v2/fills for the latest realized execution price, commission & maker/taker role."""
+    def fetch_latest_fill(self, symbol: str, since_ts: int, close_side: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Query /v2/fills for the latest realized execution price, commission, side & order metadata."""
         if self.broker_type != "DELTA" or not self.is_live_authenticated:
             return None
         pid = PAIR_SPECS[symbol]["product_id"]
@@ -1248,8 +1301,12 @@ class MultiBrokerAccountClient:
         fills = res.get("result") or []
         best_fill = None
         best_ts = -1
+        want_side = str(close_side or "").strip().lower()
         for f in fills:
             if not isinstance(f, dict):
+                continue
+            f_side = str(f.get("side") or "").strip().lower()
+            if want_side and f_side and f_side != want_side:
                 continue
             raw_t = f.get("created_at", f.get("timestamp", 0))
             f_ts = 0
@@ -1279,12 +1336,17 @@ class MultiBrokerAccountClient:
                     comm_usd = round(abs(float(raw_comm)) * DELTA_GST_MULT, 4)
                 else:
                     comm_usd = 0.0
+                meta = f.get("meta_data") if isinstance(f.get("meta_data"), dict) else {}
                 best_fill = {
                     "price": round(px, 2),
                     "role": str(f.get("role", "taker")).lower(),
                     "commission": comm_usd,
                     "size": int(abs(float(f.get("size", 0) or 0))),
                     "ts": f_ts,
+                    "side": f_side,
+                    "order_id": f.get("order_id"),
+                    "client_order_id": f.get("client_order_id") or meta.get("client_order_id") or "",
+                    "fill_type": str(f.get("fill_type") or ""),
                 }
         return best_fill
 
@@ -4605,6 +4667,8 @@ class UnifiedStrategyEngine:
             maker_frac = 0.0
             if is_delta_acct:
                 acct.ensure_leverage(symbol)
+                if acct.is_live_authenticated:
+                    acct.sweep_residual_orders(symbol, sweep_ctx="PRE_ENTRY")
                 res = acct.place_entry_order(symbol, direction, lots, ref_px)
                 if not res.get("success"):
                     HUB.record_dispatch_log(acct, "OPEN", b_sym, float(lots), False, 0, str(res.get("error", "Unknown")))
@@ -5441,7 +5505,7 @@ class UnifiedStrategyEngine:
             if pos_map is None:
                 continue
 
-            fill_queries: List[Tuple[str, int, int, int]] = []
+            fill_queries: List[Tuple[str, int, int, int, str]] = []
             adopt_syms: List[str] = []
             with HUB.lock:
                 for sym in PAIRS:
@@ -5450,7 +5514,8 @@ class UnifiedStrategyEngine:
                     ram_pos = HUB.open_positions.get((acct.id, sym))
                     if ram_pos is not None:
                         if sz == 0 or (abs(sz) < int(round(float(ram_pos["lots"])))):
-                            fill_queries.append((sym, sz, int(ram_pos.get("entry_ts", 0)), int(round(float(ram_pos["lots"])))))
+                            c_side = "buy" if ram_pos.get("direction") == "SHORT" else "sell"
+                            fill_queries.append((sym, sz, int(ram_pos.get("entry_ts", 0)), int(round(float(ram_pos["lots"]))), c_side))
                     elif sz != 0:
                         adopt_syms.append(sym)
 
@@ -5462,8 +5527,8 @@ class UnifiedStrategyEngine:
                     adopted_orders_by_sym[sym] = ores["result"]
 
             fills_by_sym: Dict[str, Optional[Dict[str, Any]]] = {}
-            for sym, _sz, e_ts, _lots in fill_queries:
-                fills_by_sym[sym] = acct.fetch_latest_fill(sym, since_ts=e_ts)
+            for sym, _sz, e_ts, _lots, c_side in fill_queries:
+                fills_by_sym[sym] = acct.fetch_latest_fill(sym, since_ts=e_ts, close_side=c_side)
 
             with HUB.lock:
                 for sym in PAIRS:
@@ -5587,29 +5652,56 @@ class UnifiedStrategyEngine:
                     fill_info = fills_by_sym.get(sym)
 
                     if sz == 0:
-                        px = (fill_info or {}).get("price") or HUB.markets[sym].last_price or ram_pos["entry_price"]
+                        px = float((fill_info or {}).get("price") or HUB.markets[sym].last_price or ram_pos["entry_price"])
                         is_mk = (fill_info or {}).get("role") == "maker"
                         if fill_info and float(fill_info.get("commission", 0.0) or 0.0) > 0:
                             ram_pos["exchange_fill_commission"] = float(fill_info["commission"])
+                        f_oid = (fill_info or {}).get("order_id")
+                        f_cid = (fill_info or {}).get("client_order_id") or ""
+                        cur_sl = float(ram_pos.get("cur_sl") or ram_pos.get("init_sl") or 0.0)
+                        s_mult = 1.0 if ram_pos.get("direction") == "LONG" else -1.0
+                        mkt_px = float(HUB.markets[sym].last_price or px)
+                        sl_tol = max(float(PAIR_SPECS[sym]["max_spread"]) * 2.5, float(ram_pos.get("sl_dist") or 0.0) * 0.20)
+                        sl_reached = (cur_sl > 0.0) and ((s_mult * (px - cur_sl) <= sl_tol) or (s_mult * (mkt_px - cur_sl) <= 0.0))
+
                         if is_mk and sym == "XAUTUSD":
                             reason = "SR_CEILING_TP"
+                            mirror_paper = True
                         elif is_mk:
                             reason = "EXCHANGE_MAKER_TP"
-                        else:
+                            mirror_paper = True
+                        elif sl_reached:
                             reason = ram_pos.get("stage_reason") or "EXCHANGE_SL"
+                            mirror_paper = True
+                        else:
+                            reason = "EXCHANGE_UNEXPECTED_FLAT"
+                            mirror_paper = False
+
+                        HUB.record_dispatch_log(
+                            acct, "CLOSE", ram_pos.get("broker_symbol", sym), float(ram_pos["lots"]),
+                            mirror_paper, 200,
+                            f"[SYNC] Flat @ ${px:.2f} ({reason}) | SL=${cur_sl:.2f} | oid={f_oid} cid={f_cid}"
+                        )
+                        if not mirror_paper:
+                            HUB.send_telegram_async(
+                                f"⚠️ <b>UNEXPECTED EXCHANGE CLOSE ({sym})</b>\nAccount: {acct.label}\nFill: <code>${px:.2f}</code> vs Cur SL: <code>${cur_sl:.2f}</code>\nOrder: <code>{f_oid}</code> ({f_cid or 'no_cid'})\nPaper Delta kept open per strategy rules.",
+                                kind="error",
+                            )
+
                         closed_entry_ts = int(ram_pos.get("entry_ts", 0))
                         self.close_position(
-                            acct, ram_pos, round(float(px), 2), reason,
+                            acct, ram_pos, round(px, 2), reason,
                             is_maker=is_mk, already_flat_on_exchange=True,
                         )
-                        # Mirror sub-second exchange SL/TP trigger onto any matching PAPER Delta account on the same trade
-                        for p_acct in list(HUB.accounts):
-                            if p_acct.broker_type == "DELTA" and not p_acct.is_live_authenticated:
-                                p_pos = HUB.open_positions.get((p_acct.id, sym))
-                                if p_pos and int(p_pos.get("entry_ts", 0)) == closed_entry_ts:
-                                    p_exit_px = float(p_pos.get("tp_price") or px) if is_mk else float(p_pos.get("cur_sl") or px)
-                                    p_reason = reason if is_mk else (p_pos.get("stage_reason") or "STOP_LOSS")
-                                    self.close_position(p_acct, p_pos, round(p_exit_px, 2), p_reason, is_maker=is_mk)
+                        # Mirror valid exchange SL/TP trigger onto any matching PAPER Delta account on the same trade
+                        if mirror_paper:
+                            for p_acct in list(HUB.accounts):
+                                if p_acct.broker_type == "DELTA" and not p_acct.is_live_authenticated:
+                                    p_pos = HUB.open_positions.get((p_acct.id, sym))
+                                    if p_pos and int(p_pos.get("entry_ts", 0)) == closed_entry_ts:
+                                        p_exit_px = float(p_pos.get("tp_price") or px) if is_mk else float(p_pos.get("cur_sl") or px)
+                                        p_reason = reason if is_mk else (p_pos.get("stage_reason") or "STOP_LOSS")
+                                        self.close_position(p_acct, p_pos, round(p_exit_px, 2), p_reason, is_maker=is_mk)
                     else:
                         ex_lots = abs(sz)
                         ram_lots_i = int(round(float(ram_pos["lots"])))
@@ -5806,6 +5898,12 @@ def stream_3asset_l2_every_second():
     for sym in PAIRS:
         prime_initial_candles_for_symbol(sym)
     ENGINE.sync_all_accounts_positions()
+    for da in startup_delta_accts:
+        for sym_l in da.enabled_pairs:
+            with HUB.lock:
+                is_flat_start = HUB.open_positions.get((da.id, sym_l)) is None
+            if is_flat_start:
+                HUB.executor.submit(da.sweep_residual_orders, sym_l, "STARTUP")
 
     last_sync_ts = time.time()
     sync_future = None
@@ -5892,7 +5990,11 @@ def stream_3asset_l2_every_second():
                     f"ETH=${snap['ETHUSD']['price']:.2f} ({snap['ETHUSD']['ratio']:.2f}x) | Open={len(HUB.open_positions)}"
                 )
 
-            if time.time() - last_sync_ts >= 5.0:
+            with HUB.lock:
+                live_delta_ids = {a.id for a in HUB.accounts if a.broker_type == "DELTA" and a.is_live_authenticated}
+                has_live_delta_open = any(p.get("account_id") in live_delta_ids for p in HUB.open_positions.values())
+            sync_interval = 1.0 if has_live_delta_open else 5.0
+            if time.time() - last_sync_ts >= sync_interval:
                 last_sync_ts = time.time()
                 if sync_future is None or sync_future.done():
                     sync_future = HUB.executor.submit(ENGINE.sync_all_accounts_positions)
