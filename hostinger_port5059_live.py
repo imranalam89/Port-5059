@@ -783,8 +783,12 @@ class MultiBrokerAccountClient:
         self.liq_guard = bool(acct_dict.get("liq_guard", True))
         # Strict privacy guarantee: ONLY a DELTA account can ever be the public default account
         self.is_default = bool(acct_dict.get("is_default", False)) if self.broker_type == "DELTA" else False
-        emode = str(acct_dict.get("entry_order_mode", "MAKER_CHASER")).upper()
-        self.entry_order_mode = emode if emode in DELTA_ENTRY_MODES else "MAKER_CHASER"
+        # All DELTA accounts enforce instant MARKET execution so zero Maker-Chaser delay shifts fills/SL across accounts
+        if self.broker_type == "DELTA":
+            self.entry_order_mode = "MARKET"
+        else:
+            emode = str(acct_dict.get("entry_order_mode", "MARKET")).upper()
+            self.entry_order_mode = emode if emode in DELTA_ENTRY_MODES else "MARKET"
 
         # Per-pair symbol, fixed lots, $/point, tick size
         raw_enabled = acct_dict.get("enabled_pairs") if isinstance(acct_dict.get("enabled_pairs"), list) else None
@@ -1039,10 +1043,12 @@ class MultiBrokerAccountClient:
         base = plev if plev > 0 else int(self.leverage or 50)
         return max(1, min(200, base))
 
-    def ensure_leverage(self, symbol: str) -> int:
+    def ensure_leverage(self, symbol: str, force: bool = False) -> int:
         target_lev = self.get_effective_leverage(symbol)
         if self.broker_type != "DELTA" or not self.is_live_authenticated:
             self.applied_pair_leverage[symbol] = target_lev
+            return target_lev
+        if not force and self.applied_pair_leverage.get(symbol) == target_lev:
             return target_lev
         pid = PAIR_SPECS[symbol]["product_id"]
         for cand_lev in ([target_lev] + [fb for fb in (100, 50, 25, 20) if fb < target_lev]):
@@ -1101,131 +1107,28 @@ class MultiBrokerAccountClient:
 
     def place_entry_order(self, symbol: str, direction: str, lots: Any, ref_price: float) -> Dict[str, Any]:
         """
-        Delta Maker-First Entry Chaser:
-        - In MAKER_CHASER mode on LIVE Delta, places a post_only limit order at best bid (LONG) / best ask (SHORT)
-          for up to 2.4s to capture Maker fee (0.01% Gold / 0.02% BTC/ETH + GST), then falls back to Market
-          for any unfilled remainder so zero valid setups are ever missed.
+        Delta Instant Market Entry:
+        - Fires an immediate Market Order (0.0s delay) across all DELTA accounts (Paper & Live)
+          so every Delta account enters simultaneously on the exact same signal tick.
         """
         int_lots = max(1, int(round(float(lots))))
-        if self.broker_type != "DELTA" or not self.is_live_authenticated or self.entry_order_mode == "MARKET":
-            res = self.place_market_order(symbol, direction, int_lots, ref_price, reduce_only=False)
-            res["entry_is_maker"] = (self.broker_type == "DELTA" and self.entry_order_mode == "MAKER_CHASER" and not self.is_live_authenticated)
-            return res
-
-        pid = PAIR_SPECS[symbol]["product_id"]
-        side = "buy" if direction == "LONG" else "sell"
-        tk = float(self.get_pair_cfg(symbol).get("tick_size", 0.01) or 0.01)
-        l2_d = HUB.markets[symbol].l2_depth if symbol in HUB.markets else {}
-        bids = l2_d.get("bids") or []
-        asks = l2_d.get("asks") or []
-        if direction == "LONG":
-            best_px = float(bids[0][0]) if bids else (float(ref_price) - tk)
-        else:
-            best_px = float(asks[0][0]) if asks else (float(ref_price) + tk)
-        px_str = f"{round_to_tick(best_px, tk):.2f}"
-
-        lim_res = self.request("POST", "/v2/orders", {
-            "product_id": pid,
-            "product_symbol": symbol,
-            "size": int_lots,
-            "side": side,
-            "order_type": "limit_order",
-            "limit_price": px_str,
-            "post_only": True,
-        }, tag=f"MAKER_ENT_{symbol}")
-
-        if not lim_res.get("success") or not isinstance(lim_res.get("result"), dict):
-            mkt_res = self.place_market_order(symbol, direction, int_lots, ref_price, reduce_only=False)
-            mkt_res["entry_is_maker"] = False
-            return mkt_res
-
-        ord_obj = lim_res["result"]
-        oid = ord_obj.get("id")
-        init_state = str(ord_obj.get("state", "")).lower()
-        if not oid or init_state in ("cancelled", "rejected"):
-            mkt_res = self.place_market_order(symbol, direction, int_lots, ref_price, reduce_only=False)
-            mkt_res["entry_is_maker"] = False
-            return mkt_res
-
-        filled_lots = 0
-        fill_px_lim = float(px_str)
-        for _ in range(4):
-            time.sleep(0.6)
-            chk = self.request("GET", f"/v2/orders/{oid}", tag=f"CHK_ENT_{symbol}")
-            if chk.get("success") and isinstance(chk.get("result"), dict):
-                o_cur = chk["result"]
-                st = str(o_cur.get("state", "")).lower()
-                unfilled = int(round(float(o_cur.get("unfilled_size", int_lots) or 0)))
-                filled_lots = max(0, int_lots - unfilled)
-                avg_p = o_cur.get("average_fill_price") or o_cur.get("limit_price")
-                if avg_p:
-                    try:
-                        fill_px_lim = float(avg_p)
-                    except Exception:
-                        pass
-                if unfilled <= 0 or st == "closed":
-                    if unfilled <= 0:
-                        return {
-                            "success": True,
-                            "entry_is_maker": True,
-                            "maker_lots": int_lots,
-                            "taker_lots": 0,
-                            "result": {"id": oid, "average_fill_price": str(round(fill_px_lim, 2))},
-                        }
-                    break
-                if st in ("cancelled", "rejected"):
-                    break
-
-        # Cancel remaining resting order, re-check final fill state to prevent cancel-race double fills,
-        # then market-fill ONLY the true unfilled remainder so zero setups are missed or double-sized.
-        self.request("DELETE", "/v2/orders", {"id": oid, "product_id": pid}, tag=f"CANCEL_ENT_{symbol}")
-        final_chk = self.request("GET", f"/v2/orders/{oid}", tag=f"FINAL_CHK_ENT_{symbol}")
-        if final_chk.get("success") and isinstance(final_chk.get("result"), dict):
-            o_fin = final_chk["result"]
-            unfilled_fin = int(round(float(o_fin.get("unfilled_size", max(0, int_lots - filled_lots)) or 0)))
-            filled_lots = max(filled_lots, max(0, int_lots - unfilled_fin))
-            avg_fin = o_fin.get("average_fill_price") or o_fin.get("limit_price")
-            if avg_fin:
-                try:
-                    fill_px_lim = float(avg_fin)
-                except Exception:
-                    pass
-
-        rem_lots = max(0, int_lots - filled_lots)
-        if rem_lots <= 0:
-            return {
-                "success": True,
-                "entry_is_maker": True,
-                "maker_frac": 1.0,
-                "maker_lots": int_lots,
-                "taker_lots": 0,
-                "result": {"id": oid, "average_fill_price": str(round(fill_px_lim, 2))},
-            }
-
-        mkt_res = self.place_market_order(symbol, direction, rem_lots, ref_price, reduce_only=False)
-        if not mkt_res.get("success"):
-            if filled_lots > 0:
-                return {
-                    "success": True,
-                    "entry_is_maker": True,
-                    "maker_frac": 1.0,
-                    "partial_entry_lots": filled_lots,
-                    "maker_lots": filled_lots,
-                    "taker_lots": 0,
-                    "result": {"id": oid, "average_fill_price": str(round(fill_px_lim, 2))},
-                }
-            return mkt_res
-
-        mkt_px_raw = (mkt_res.get("result") or {}).get("average_fill_price") if isinstance(mkt_res.get("result"), dict) else None
-        mkt_px = float(mkt_px_raw) if mkt_px_raw else float(ref_price)
-        blended_px = ((filled_lots * fill_px_lim) + (rem_lots * mkt_px)) / float(int_lots)
-        mkt_res["entry_is_maker"] = (filled_lots > 0 and rem_lots == 0)
-        mkt_res["maker_frac"] = round(filled_lots / float(int_lots), 4)
-        mkt_res["maker_lots"] = filled_lots
-        mkt_res["taker_lots"] = rem_lots
-        if isinstance(mkt_res.get("result"), dict):
-            mkt_res["result"]["average_fill_price"] = str(round(blended_px, 2))
-        return mkt_res
+        res = self.place_market_order(symbol, direction, int_lots, ref_price, reduce_only=False)
+        res["entry_is_maker"] = False
+        res["maker_frac"] = 0.0
+        res["maker_lots"] = 0
+        res["taker_lots"] = int_lots
+        if self.broker_type == "DELTA" and self.is_live_authenticated and res.get("success"):
+            ord_res = res.get("result") if isinstance(res.get("result"), dict) else {}
+            avg_raw = ord_res.get("average_fill_price") if ord_res else None
+            try:
+                avg_val = float(avg_raw) if avg_raw is not None else 0.0
+            except Exception:
+                avg_val = 0.0
+            if avg_val <= 0:
+                latest_f = self.fetch_latest_fill(symbol, since_ts=int(time.time()) - 5)
+                if latest_f and float(latest_f.get("price") or 0.0) > 0 and isinstance(res.get("result"), dict):
+                    res["result"]["average_fill_price"] = str(round(float(latest_f["price"]), 2))
+        return res
 
     def place_maker_tp_order(self, symbol: str, direction: str, lots: Any, tp_price: float) -> Optional[Any]:
         """Places a resting exchange-side reduce-only Maker Limit TP order on Delta Exchange."""
@@ -1296,6 +1199,33 @@ class MultiBrokerAccountClient:
             pos_state["exchange_sl_price"] = target_sl
             pos_state["sl_order_lots"] = int_lots
 
+    def cancel_known_bracket_orders(self, symbol: str, pos_state: Optional[Dict[str, Any]] = None):
+        """Fast pre-close cancel of known SL/TP order IDs so reduce-only market close fires immediately."""
+        if self.broker_type != "DELTA" or not pos_state:
+            return
+        pid = PAIR_SPECS[symbol]["product_id"]
+        if self.is_live_authenticated:
+            if pos_state.get("sl_order_id"):
+                self.request("DELETE", "/v2/orders", {"id": pos_state["sl_order_id"], "product_id": pid}, tag=f"GHOST_SL_{symbol}")
+            for tp_oid in pos_state.get("tp_order_ids", []):
+                if tp_oid:
+                    self.request("DELETE", "/v2/orders", {"id": tp_oid, "product_id": pid}, tag=f"GHOST_TP_{symbol}")
+        pos_state["sl_order_id"] = None
+        pos_state["exchange_sl_price"] = None
+        pos_state["tp_order_ids"] = []
+
+    def sweep_residual_orders(self, symbol: str):
+        """Post-close sweep of any open/pending orders for this symbol on Delta Exchange."""
+        if self.broker_type != "DELTA" or not self.is_live_authenticated:
+            return
+        pid = PAIR_SPECS[symbol]["product_id"]
+        open_res = self.request("GET", f"/v2/orders?product_id={pid}&states=open,pending", tag=f"SWEEP_GET_{symbol}")
+        if open_res.get("success"):
+            for o in open_res.get("result", []):
+                oid = o.get("id")
+                if oid:
+                    self.request("DELETE", "/v2/orders", {"id": oid, "product_id": pid}, tag=f"SWEEP_DEL_{symbol}")
+
     def cancel_all_symbol_orders(self, symbol: str, pos_state: Optional[Dict[str, Any]] = None):
         """Zero-Ghost Cleanup: Cancels all resting TP & SL orders for this symbol on Delta Exchange."""
         if self.broker_type != "DELTA":
@@ -1304,24 +1234,8 @@ class MultiBrokerAccountClient:
                 pos_state["exchange_sl_price"] = None
                 pos_state["tp_order_ids"] = []
             return
-        pid = PAIR_SPECS[symbol]["product_id"]
-        if self.is_live_authenticated:
-            if pos_state:
-                if pos_state.get("sl_order_id"):
-                    self.request("DELETE", "/v2/orders", {"id": pos_state["sl_order_id"], "product_id": pid}, tag=f"GHOST_SL_{symbol}")
-                for tp_oid in pos_state.get("tp_order_ids", []):
-                    if tp_oid:
-                        self.request("DELETE", "/v2/orders", {"id": tp_oid, "product_id": pid}, tag=f"GHOST_TP_{symbol}")
-            open_res = self.request("GET", f"/v2/orders?product_id={pid}&states=open,pending", tag=f"SWEEP_GET_{symbol}")
-            if open_res.get("success"):
-                for o in open_res.get("result", []):
-                    oid = o.get("id")
-                    if oid:
-                        self.request("DELETE", "/v2/orders", {"id": oid, "product_id": pid}, tag=f"SWEEP_DEL_{symbol}")
-        if pos_state:
-            pos_state["sl_order_id"] = None
-            pos_state["exchange_sl_price"] = None
-            pos_state["tp_order_ids"] = []
+        self.cancel_known_bracket_orders(symbol, pos_state)
+        self.sweep_residual_orders(symbol)
 
     def fetch_latest_fill(self, symbol: str, since_ts: int) -> Optional[Dict[str, Any]]:
         """Query /v2/fills for the latest realized execution price, commission & maker/taker role."""
@@ -2097,6 +2011,17 @@ class UnifiedFloorHub:
                 accts = data.get("accounts", [])
                 if isinstance(accts, list) and accts:
                     self.accounts = [MultiBrokerAccountClient(a, ENV_CFG["DELTA_BASE_URL"]) for a in accts]
+                saved_open = data.get("open_positions", [])
+                if isinstance(saved_open, list) and saved_open:
+                    valid_ids = {a.id for a in self.accounts}
+                    for p in saved_open:
+                        if isinstance(p, dict):
+                            aid = str(p.get("account_id") or "")
+                            sym = str(p.get("symbol") or "")
+                            if aid in valid_ids and sym in PAIRS:
+                                if not p.get("chart_entry_price") and p.get("entry_price"):
+                                    p["chart_entry_price"] = float(p["entry_price"])
+                                self.open_positions[(aid, sym)] = p
             except Exception as e:
                 print(f"[CONFIG LOAD NOTICE] {e}")
 
@@ -2107,7 +2032,7 @@ class UnifiedFloorHub:
                 "label": "Primary Delta Account",
                 "broker_type": "DELTA",
                 "sizing_mode": "MAX_RISK_USD",
-                "entry_order_mode": "MAKER_CHASER",
+                "entry_order_mode": "MARKET",
                 "delta_account_id": ENV_CFG["DELTA_ACCOUNT_ID"] or "PRIMARY-01",
                 "api_key": ENV_CFG["DELTA_API_KEY"],
                 "api_secret": ENV_CFG["DELTA_API_SECRET"],
@@ -2160,6 +2085,7 @@ class UnifiedFloorHub:
                 "specialist_cd_until": spec_cds,
                 "telegram": self.telegram,
                 "accounts": [a.to_storage_dict() for a in self.accounts],
+                "open_positions": [dict(p) for p in self.open_positions.values()],
             }
             try:
                 with open(MULTIBROKER_CONFIG_PATH, "w", encoding="utf-8") as f:
@@ -4655,11 +4581,15 @@ class UnifiedStrategyEngine:
         sl_dist = float(sig["sl_dist"])
         exit_sd = float(sig["exit_sd"])
         sr_info = sig["sr_info"]
+        # Shared chart reference levels for all DELTA accounts (exact same Preset SL, Preset TP & Trailing SL)
+        chart_entry_px = round_symbol_tick(symbol, float(ref_px))
+        chart_init_sl = round_symbol_tick(symbol, float(sig.get("sl_price") or (chart_entry_px - s_mult * sl_dist)))
 
         def _open_for_account(acct: MultiBrokerAccountClient):
             pcfg = acct.get_pair_cfg(symbol)
             if not pcfg.get("enabled", True):
                 return
+            is_delta_acct = (acct.broker_type == "DELTA")
             lots, unit_qty, margin_usd = self.compute_account_lots(acct, symbol, ref_px, sl_dist)
             b_sym = pcfg["symbol"]
             if float(lots) <= 0:
@@ -4673,7 +4603,7 @@ class UnifiedStrategyEngine:
 
             entry_is_maker = False
             maker_frac = 0.0
-            if acct.broker_type == "DELTA":
+            if is_delta_acct:
                 acct.ensure_leverage(symbol)
                 res = acct.place_entry_order(symbol, direction, lots, ref_px)
                 if not res.get("success"):
@@ -4713,7 +4643,18 @@ class UnifiedStrategyEngine:
                 fill_px = round(ref_px, 2)
 
             fill_px = round_symbol_tick(symbol, fill_px)
-            init_sl = round_symbol_tick(symbol, fill_px - s_mult * sl_dist)
+            if is_delta_acct:
+                init_sl = chart_init_sl
+                tk_sym = float(pcfg.get("tick_size") or 0.01)
+                if acct.is_live_authenticated:
+                    if is_long and init_sl >= fill_px:
+                        init_sl = round_symbol_tick(symbol, fill_px - 2.0 * tk_sym)
+                    elif (not is_long) and init_sl <= fill_px:
+                        init_sl = round_symbol_tick(symbol, fill_px + 2.0 * tk_sym)
+                anchor_px = chart_entry_px
+            else:
+                init_sl = round_symbol_tick(symbol, fill_px - s_mult * sl_dist)
+                anchor_px = fill_px
 
             # Build partial TP tranches (skip splitting when position is at minimum 1 contract / 0.01 lot)
             active_partials = []
@@ -4734,8 +4675,8 @@ class UnifiedStrategyEngine:
                         p_lots = min(p_lots, max(0.0, rem_alloc - 1.0)) if rem_alloc > 1.0 else 0.0
                     if p_lots >= min_unit:
                         rem_alloc = round(rem_alloc - p_lots, 4)
-                        tp_px_i = round(fill_px + s_mult * float(p["r"]) * exit_sd, 2)
-                        oid = acct.place_maker_tp_order(symbol, direction, p_lots, tp_px_i) if acct.broker_type == "DELTA" else None
+                        tp_px_i = round_symbol_tick(symbol, anchor_px + s_mult * float(p["r"]) * exit_sd) if is_delta_acct else round(fill_px + s_mult * float(p["r"]) * exit_sd, 2)
+                        oid = acct.place_maker_tp_order(symbol, direction, p_lots, tp_px_i) if is_delta_acct else None
                         if oid:
                             tp_order_ids.append(oid)
                         active_partials.append({
@@ -4748,20 +4689,20 @@ class UnifiedStrategyEngine:
                             "order_id": oid,
                         })
 
-            outer_tp_px = (sig.get("sr_info", {}).get("tp_price") or front_run_htf_target(symbol, fill_px + s_mult * float(sig["outer_tp_r"]) * exit_sd, direction)) if sig.get("outer_tp_r") else 0.0
+            outer_tp_px = (sig.get("sr_info", {}).get("tp_price") or front_run_htf_target(symbol, anchor_px + s_mult * float(sig["outer_tp_r"]) * exit_sd, direction)) if sig.get("outer_tp_r") else 0.0
             outer_tp_px = round_symbol_tick(symbol, outer_tp_px) if outer_tp_px > 0 else 0.0
             tp_display_px = active_partials[0]["px"] if active_partials else (outer_tp_px if outer_tp_px > 0 else (sr_info["tp_price"] if symbol == "XAUTUSD" else 0.0))
-            tp_dist_saved = round(abs(float(tp_display_px) - fill_px), 2) if tp_display_px else round(exit_sd * 2.5, 2)
+            tp_dist_saved = round(abs(float(tp_display_px) - anchor_px), 2) if tp_display_px else round(exit_sd * 2.5, 2)
 
-            if acct.broker_type == "DELTA" and not active_partials and tp_display_px > 0 and (symbol == "XAUTUSD" or outer_tp_px > 0):
+            if is_delta_acct and not active_partials and tp_display_px > 0 and (symbol == "XAUTUSD" or outer_tp_px > 0):
                 oid = acct.place_maker_tp_order(symbol, direction, lots, tp_display_px)
                 if oid:
                     tp_order_ids.append(oid)
 
             spec = PAIR_SPECS[symbol]
             in_rate = (maker_frac * spec["maker_fee"]) + ((1.0 - maker_frac) * spec["taker_fee"])
-            fee_be_pts = (((in_rate + spec["taker_fee"]) * DELTA_GST_MULT * fill_px) + (0.04 * sl_dist)) if acct.broker_type == "DELTA" else 0.0
-            if acct.broker_type == "DELTA":
+            fee_be_pts = (((spec["taker_fee"] * 2.0) * DELTA_GST_MULT * chart_entry_px) + (0.04 * sl_dist)) if is_delta_acct else 0.0
+            if is_delta_acct:
                 entry_fee = round(unit_qty * fill_px * in_rate * DELTA_GST_MULT, 4)
             else:
                 entry_fee = self._est_fee(acct, symbol, float(lots), fill_px, is_maker=entry_is_maker, sides=1)
@@ -4794,6 +4735,7 @@ class UnifiedStrategyEngine:
                 "pattern_cd_secs": int(sig.get("pattern_cd_secs", 0) or 0),
                 "outer_tp_r": float(sig.get("outer_tp_r", 0.0) or 0.0),
                 "sl_tier": sig["sl_tier"],
+                "chart_entry_price": chart_entry_px if is_delta_acct else fill_px,
                 "entry_price": fill_px,
                 "current_price": fill_px,
                 "init_sl": init_sl,
@@ -4837,13 +4779,14 @@ class UnifiedStrategyEngine:
                 "sr_walls": list(sr_info.get("sr_walls", [])),
             }
 
-            if acct.broker_type == "DELTA":
+            if is_delta_acct:
                 acct.sync_exchange_sl(symbol, direction, lots, init_sl, pos_obj)
             else:
                 pos_obj["exchange_sl_price"] = init_sl
 
             with HUB.lock:
                 HUB.open_positions[(acct.id, symbol)] = pos_obj
+                HUB.save_runtime_config()
 
             print(
                 f"[👑 ENTRY {symbol} -> {acct.broker_type}:{b_sym}] Account={acct.label} | {direction} {lots} Lots @ ${fill_px:.2f} "
@@ -5000,7 +4943,9 @@ class UnifiedStrategyEngine:
         pos["hold_mins"] = max(0, int((now_ts - pos["entry_ts"]) // 60))
         is_long = pos["direction"] == "LONG"
         s_mult = 1.0 if is_long else -1.0
+        is_delta = (acct.broker_type == "DELTA")
         e_px = float(pos["entry_price"])
+        chart_e_px = float(pos.get("chart_entry_price") or e_px) if is_delta else e_px
         sl_dist = float(pos["sl_dist"])
         exit_sd = float(pos["exit_sd"])
         cur_sl = float(pos["cur_sl"])
@@ -5012,7 +4957,7 @@ class UnifiedStrategyEngine:
         open_fee = self._est_roundtrip_fee(
             acct,
             symbol,
-            float(pos["unit_qty"]) if acct.broker_type == "DELTA" else float(pos["lots"]),
+            float(pos["unit_qty"]) if is_delta else float(pos["lots"]),
             e_px,
             c_px,
             entry_is_maker=bool(pos.get("entry_is_maker", False)),
@@ -5023,14 +4968,14 @@ class UnifiedStrategyEngine:
         pos["fee_usd"] = round(tot_fee, 2)
         pos["unrealized_pnl_usd"] = round(tot_gross - tot_fee, 2)
 
-        fav = (h_px - e_px) if is_long else (e_px - l_px)
+        fav = (h_px - chart_e_px) if is_long else (chart_e_px - l_px)
         if fav > pos["peak_fav"]:
             pos["peak_fav"] = fav
             pos["peak_bar"] = pos["hold_mins"]
 
         mfe_r = pos["peak_fav"] / exit_sd if exit_sd > 0 else 0.0
-        cur_close_r = s_mult * (c_px - e_px) / exit_sd if exit_sd > 0 else 0.0
-        sl_close_r = s_mult * (c_px - e_px) / sl_dist if sl_dist > 0 else 0.0
+        cur_close_r = s_mult * (c_px - chart_e_px) / exit_sd if exit_sd > 0 else 0.0
+        sl_close_r = s_mult * (c_px - chart_e_px) / sl_dist if sl_dist > 0 else 0.0
 
         # 1. Active 1-Second Failsafe Stop-Loss / Trailing-Stop Cut
         stop_hit = (l_px <= cur_sl) if is_long else (h_px >= cur_sl)
@@ -5043,7 +4988,7 @@ class UnifiedStrategyEngine:
         for p in pos.get("active_partials", []):
             if p["done"] or float(pos["lots"]) <= 0:
                 continue
-            if acct.broker_type == "DELTA" and acct.is_live_authenticated and p.get("order_id"):
+            if is_delta and acct.is_live_authenticated and p.get("order_id"):
                 continue
             tp_hit = (h_px >= p["px"]) if is_long else (l_px <= p["px"])
             if tp_hit:
@@ -5054,7 +4999,7 @@ class UnifiedStrategyEngine:
                     return
                 self._record_partial_scale_out(acct, pos, take_l, p["px"], spec["maker_fee"], p["name"])
                 if p.get("stop_r") is not None:
-                    ns = round(e_px + s_mult * float(p["stop_r"]) * exit_sd, 2)
+                    ns = round_symbol_tick(symbol, chart_e_px + s_mult * float(p["stop_r"]) * exit_sd) if is_delta else round(e_px + s_mult * float(p["stop_r"]) * exit_sd, 2)
                     if (ns > pos["cur_sl"] and ns < c_px) if is_long else (ns < pos["cur_sl"] and ns > c_px):
                         pos["cur_sl"] = ns
                         pos["sl_price"] = ns
@@ -5064,7 +5009,7 @@ class UnifiedStrategyEngine:
 
         # 3. Gold Outer Chart S/R Ceiling TP + BTC 24H 5.0R Runner TP
         if (symbol == "XAUTUSD" or pos.get("outer_tp_r", 0.0) > 0) and pos.get("tp_price"):
-            if not (acct.broker_type == "DELTA" and acct.is_live_authenticated and pos.get("tp_order_ids")):
+            if not (is_delta and acct.is_live_authenticated and pos.get("tp_order_ids")):
                 tp_px = float(pos["tp_price"])
                 if tp_px > 0 and ((is_long and h_px >= tp_px) or ((not is_long) and l_px <= tp_px)):
                     tp_tag = "TP2_RUNNER" if pos.get("outer_tp_r", 0.0) > 0 else "SR_CEILING_TP"
@@ -5114,7 +5059,7 @@ class UnifiedStrategyEngine:
                             return
                         elif not pos.get("sr_partial_done"):
                             pos["sr_partial_done"] = True
-                            ns = round_symbol_tick(symbol, e_px + s_mult * max(0.48, cur_close_r * 0.62) * exit_sd)
+                            ns = round_symbol_tick(symbol, chart_e_px + s_mult * max(0.48, cur_close_r * 0.62) * exit_sd)
                             if (ns > pos["cur_sl"] and ns < c_px) if is_long else (ns < pos["cur_sl"] and ns > c_px):
                                 pos["cur_sl"] = ns
                                 pos["sl_price"] = ns
@@ -5124,7 +5069,7 @@ class UnifiedStrategyEngine:
                         break
                 elif mfe_r > 1.08 * w:
                     flip_mult = 0.86 if symbol == "XAUTUSD" else 0.82
-                    flip_sl = round_symbol_tick(symbol, e_px + s_mult * (w * flip_mult) * exit_sd)
+                    flip_sl = round_symbol_tick(symbol, chart_e_px + s_mult * (w * flip_mult) * exit_sd)
                     if (flip_sl > pos["cur_sl"] and flip_sl < c_px) if is_long else (flip_sl < pos["cur_sl"] and flip_sl > c_px):
                         pos["cur_sl"] = flip_sl
                         pos["sl_price"] = flip_sl
@@ -5181,7 +5126,7 @@ class UnifiedStrategyEngine:
                         if symbol == "ETHUSD":
                             if not pos.get("rev_partial_done"):
                                 pos["rev_partial_done"] = True
-                                ns = round_symbol_tick(symbol, e_px + s_mult * max(0.42, cur_close_r * 0.60) * exit_sd)
+                                ns = round_symbol_tick(symbol, chart_e_px + s_mult * max(0.42, cur_close_r * 0.60) * exit_sd)
                                 if (ns > pos["cur_sl"] and ns < c_px) if is_long else (ns < pos["cur_sl"] and ns > c_px):
                                     pos["cur_sl"] = ns
                                     pos["sl_price"] = ns
@@ -5202,7 +5147,7 @@ class UnifiedStrategyEngine:
             ema15_lost = (c_px < ctx["ema15"]) if is_long else (c_px > ctx["ema15"])
             if flow_flip or (stalled and ema15_lost):
                 lock_dist = max(stall_lock_r * exit_sd, max(0.35, pos.get("fee_be_pts", 0.0)) if symbol == "XAUTUSD" else pos.get("fee_be_pts", 0.0))
-                lock_px = round_symbol_tick(symbol, e_px + s_mult * lock_dist)
+                lock_px = round_symbol_tick(symbol, chart_e_px + s_mult * lock_dist)
                 if (c_px >= lock_px and lock_px > pos["cur_sl"]) if is_long else (c_px <= lock_px and lock_px < pos["cur_sl"]):
                     pos["cur_sl"] = lock_px
                     pos["sl_price"] = lock_px
@@ -5213,7 +5158,7 @@ class UnifiedStrategyEngine:
             elif symbol == "XAUTUSD" and stalled and (not ema15_lost) and (not pos.get("stall_locked")):
                 breath_r = min(0.40, max(0.12, mfe_r - 0.52))
                 lock_dist = max(breath_r * exit_sd, max(0.35, pos.get("fee_be_pts", 0.0)))
-                lock_px = round_symbol_tick(symbol, e_px + s_mult * lock_dist)
+                lock_px = round_symbol_tick(symbol, chart_e_px + s_mult * lock_dist)
                 if (c_px >= lock_px and lock_px > pos["cur_sl"]) if is_long else (c_px <= lock_px and lock_px < pos["cur_sl"]):
                     pos["cur_sl"] = lock_px
                     pos["sl_price"] = lock_px
@@ -5229,7 +5174,7 @@ class UnifiedStrategyEngine:
             be_lock = 0.45 if symbol == "XAUTUSD" else (0.40 if symbol == "BTCUSD" else 0.42)
         if pos["stage"] <= 1 and mfe_r >= be_trig:
             be_dist = max(be_lock * exit_sd, max(0.35, pos.get("fee_be_pts", 0.0))) if symbol == "XAUTUSD" else (be_lock * exit_sd)
-            be_px = round_symbol_tick(symbol, e_px + s_mult * be_dist)
+            be_px = round_symbol_tick(symbol, chart_e_px + s_mult * be_dist)
             if (be_px > pos["cur_sl"] and be_px < c_px) if is_long else (be_px < pos["cur_sl"] and be_px > c_px):
                 pos["cur_sl"] = be_px
                 pos["sl_price"] = be_px
@@ -5241,7 +5186,7 @@ class UnifiedStrategyEngine:
         # 7B. Port 5059 P3 Progressive Exhaustion Locks (BTC PROGRESSIVE_STALL_LOCK & ETH GAP_BRIDGE_LOCK)
         if is_bar_close and symbol == "BTCUSD" and (0.85 <= mfe_r < 1.35) and pos["hold_mins"] >= 14 and (pos["hold_mins"] - pos["peak_bar"]) >= 8:
             prog_keep = 0.55 if pos["hold_mins"] >= 22 else 0.50
-            prog_sl = round_symbol_tick("BTCUSD", e_px + s_mult * (prog_keep * pos["peak_fav"]))
+            prog_sl = round_symbol_tick("BTCUSD", chart_e_px + s_mult * (prog_keep * pos["peak_fav"]))
             if (prog_sl > pos["cur_sl"] and prog_sl < c_px) if is_long else (prog_sl < pos["cur_sl"] and prog_sl > c_px):
                 pos["cur_sl"] = prog_sl
                 pos["sl_price"] = prog_sl
@@ -5250,7 +5195,7 @@ class UnifiedStrategyEngine:
                 sl_changed = True
         elif is_bar_close and symbol == "ETHUSD" and (0.80 <= mfe_r < 1.35) and pos["hold_mins"] >= 10 and (pos["hold_mins"] - pos["peak_bar"]) >= 6:
             gap_keep = 0.56 if pos["hold_mins"] >= 18 else 0.48
-            gap_sl = round_symbol_tick("ETHUSD", e_px + s_mult * (gap_keep * pos["peak_fav"]))
+            gap_sl = round_symbol_tick("ETHUSD", chart_e_px + s_mult * (gap_keep * pos["peak_fav"]))
             if (gap_sl > pos["cur_sl"] and gap_sl < c_px) if is_long else (gap_sl < pos["cur_sl"] and gap_sl > c_px):
                 pos["cur_sl"] = gap_sl
                 pos["sl_price"] = gap_sl
@@ -5261,7 +5206,7 @@ class UnifiedStrategyEngine:
         # 8. Pillar 3C: Continuous S/R-Aware Ratchet Trailing SL + Swing Floor (or Exact 1.50R 0.58*peak_fav on 24H_BTC_TREND_PB_KZ)
         if is_btc_24h_kz:
             if mfe_r >= 1.50:
-                cand_sl = round((e_px + s_mult * (0.58 * pos["peak_fav"])) * 2.0) / 2.0
+                cand_sl = round((chart_e_px + s_mult * (0.58 * pos["peak_fav"])) * 2.0) / 2.0
                 if (cand_sl > pos["cur_sl"] and cand_sl < c_px) if is_long else (cand_sl < pos["cur_sl"] and cand_sl > c_px):
                     pos["cur_sl"] = cand_sl
                     pos["sl_price"] = cand_sl
@@ -5284,7 +5229,7 @@ class UnifiedStrategyEngine:
                     keep_pct = 0.62 if in_sr else 0.52
                     floor_r = 0.40
                 ratchet_r = max(floor_r, mfe_r * keep_pct)
-                cand_sl = e_px + s_mult * ratchet_r * exit_sd
+                cand_sl = chart_e_px + s_mult * ratchet_r * exit_sd
                 if trail_ctx and mfe_r >= (1.50 if symbol == "XAUTUSD" else 1.60):
                     if symbol == "XAUTUSD":
                         sw_px = (trail_ctx["swing_12_low"] - 0.15 * exit_sd) if is_long else (trail_ctx["swing_12_high"] + 0.15 * exit_sd)
@@ -5301,7 +5246,7 @@ class UnifiedStrategyEngine:
                     sl_changed = True
 
         if sl_changed:
-            if acct.broker_type == "DELTA":
+            if is_delta:
                 acct.sync_exchange_sl(symbol, pos["direction"], pos["lots"], pos["cur_sl"], pos)
             else:
                 trail_offset = s_mult * (float(pos["cur_sl"]) - e_px)
@@ -5310,8 +5255,9 @@ class UnifiedStrategyEngine:
                     sl_dist, float(pos.get("tp_dist", 0.0)), trail_offset=trail_offset,
                     reason=pos.get("stage_reason") or "TRAIL_SL",
                 )
+            HUB.save_runtime_config()
             # Send ONE Default-Delta Trailing SL milestone alert (throttled to clean milestones, no back-to-back burst)
-            locked_r = round(s_mult * (float(pos["cur_sl"]) - e_px) / max(sl_dist, 1e-6), 2)
+            locked_r = round(s_mult * (float(pos["cur_sl"]) - chart_e_px) / max(sl_dist, 1e-6), 2)
             st_reason = str(pos.get("stage_reason") or "TRAIL_SL")
             entry_bucket = int(pos.get("entry_ts", 0) // 60)
             last_alert_r = float(pos.get("last_alerted_locked_r", -99.0))
@@ -5359,7 +5305,7 @@ class UnifiedStrategyEngine:
         pos["last_close_attempt_ts"] = now_ts
 
         if acct.broker_type == "DELTA":
-            acct.cancel_all_symbol_orders(symbol, pos)
+            acct.cancel_known_bracket_orders(symbol, pos)
             if not already_flat_on_exchange and float(pos["lots"]) > 0:
                 res = acct.place_market_order(symbol, pos["direction"], pos["lots"], exit_px, reduce_only=True)
                 if acct.is_live_authenticated and not res.get("success"):
@@ -5375,6 +5321,8 @@ class UnifiedStrategyEngine:
                     acct, "CLOSE", pos.get("broker_symbol", symbol), float(pos["lots"]),
                     True, 200 if acct.is_live_authenticated else 0, f"Closed @ ${exit_px:.2f} ({reason})"
                 )
+            if acct.is_live_authenticated:
+                HUB.executor.submit(acct.sweep_residual_orders, symbol)
         else:
             if not already_flat_on_exchange and float(pos["lots"]) > 0:
                 acct.dispatch_broker_action(
@@ -5494,6 +5442,7 @@ class UnifiedStrategyEngine:
                 continue
 
             fill_queries: List[Tuple[str, int, int, int]] = []
+            adopt_syms: List[str] = []
             with HUB.lock:
                 for sym in PAIRS:
                     ex_pos = pos_map.get(sym, {"size": 0})
@@ -5502,6 +5451,15 @@ class UnifiedStrategyEngine:
                     if ram_pos is not None:
                         if sz == 0 or (abs(sz) < int(round(float(ram_pos["lots"])))):
                             fill_queries.append((sym, sz, int(ram_pos.get("entry_ts", 0)), int(round(float(ram_pos["lots"])))))
+                    elif sz != 0:
+                        adopt_syms.append(sym)
+
+            adopted_orders_by_sym: Dict[str, List[Dict[str, Any]]] = {}
+            for sym in adopt_syms:
+                pid = PAIR_SPECS[sym]["product_id"]
+                ores = acct.request("GET", f"/v2/orders?product_id={pid}&states=open,pending", tag=f"ADOPT_ORD_{sym}")
+                if ores.get("success") and isinstance(ores.get("result"), list):
+                    adopted_orders_by_sym[sym] = ores["result"]
 
             fills_by_sym: Dict[str, Optional[Dict[str, Any]]] = {}
             for sym, _sz, e_ts, _lots in fill_queries:
@@ -5514,6 +5472,117 @@ class UnifiedStrategyEngine:
                     key = (acct.id, sym)
                     ram_pos = HUB.open_positions.get(key)
                     if ram_pos is None:
+                        if sz != 0:
+                            spec = PAIR_SPECS[sym]
+                            pcfg = acct.get_pair_cfg(sym)
+                            dir_ad = "LONG" if sz > 0 else "SHORT"
+                            s_m = 1.0 if dir_ad == "LONG" else -1.0
+                            lots_ad = abs(sz)
+                            e_px_ad = round_symbol_tick(sym, float(ex_pos.get("entry_price") or HUB.markets[sym].last_price or 0.0))
+                            if e_px_ad > 0:
+                                sl_oid_ad = None
+                                sl_px_ad = 0.0
+                                tp_oids_ad: List[Any] = []
+                                tp_px_ad = 0.0
+                                for o in adopted_orders_by_sym.get(sym, []):
+                                    if not isinstance(o, dict):
+                                        continue
+                                    st_type = str(o.get("stop_order_type") or "").lower()
+                                    o_type = str(o.get("order_type") or "").lower()
+                                    if st_type == "stop_loss_order" or o.get("stop_price"):
+                                        sl_oid_ad = o.get("id")
+                                        try:
+                                            sl_px_ad = round_symbol_tick(sym, float(o.get("stop_price") or 0.0))
+                                        except Exception:
+                                            sl_px_ad = 0.0
+                                    elif o_type == "limit_order" and o.get("reduce_only"):
+                                        if o.get("id"):
+                                            tp_oids_ad.append(o.get("id"))
+                                        try:
+                                            tp_px_ad = round_symbol_tick(sym, float(o.get("limit_price") or 0.0))
+                                        except Exception:
+                                            pass
+                                sl_dist_ad = round_symbol_tick(sym, abs(e_px_ad - sl_px_ad)) if sl_px_ad > 0 else float(spec["sl_min"])
+                                sl_dist_ad = max(sl_dist_ad, float(spec["sl_min"]))
+                                if sl_px_ad <= 0:
+                                    sl_px_ad = round_symbol_tick(sym, e_px_ad - s_m * sl_dist_ad)
+                                unit_q_ad = round(lots_ad * float(spec["lot_size"]), 5)
+                                ent_ts_ad = int(time.time())
+                                adopted_pos: Dict[str, Any] = {
+                                    "id": int(time.time() * 1000) % 1000000,
+                                    "account_id": acct.id,
+                                    "account_label": acct.label,
+                                    "broker_type": "DELTA",
+                                    "broker_symbol": sym,
+                                    "sizing_mode": acct.sizing_mode,
+                                    "entry_is_maker": False,
+                                    "maker_frac": 0.0,
+                                    "point_value": float(pcfg["point_value"]),
+                                    "tick_size": float(pcfg["tick_size"]),
+                                    "symbol": sym,
+                                    "direction": dir_ad,
+                                    "tf": "5m",
+                                    "setup_agent": "EXCHANGE_ADOPTED",
+                                    "initiator": "EXCHANGE_SYNC",
+                                    "orig_agent": "EXCHANGE_ADOPTED",
+                                    "playbook": "ADOPTED_LIVE_POSITION",
+                                    "chosen_from": "EXCHANGE_SYNC",
+                                    "member_profiles": ["P3_FULL_20YR_NO_HALFCUT"],
+                                    "david_twins_wr": 70.0,
+                                    "david_twins_pf": 2.5,
+                                    "eth_pre_sl_cut": False,
+                                    "fast_24h_be": False,
+                                    "pattern_cd_secs": 0,
+                                    "outer_tp_r": round(abs(tp_px_ad - e_px_ad) / max(sl_dist_ad, 1e-6), 2) if tp_px_ad > 0 else 0.0,
+                                    "sl_tier": "EXCHANGE_ADOPTED",
+                                    "chart_entry_price": e_px_ad,
+                                    "entry_price": e_px_ad,
+                                    "current_price": HUB.markets[sym].last_price or e_px_ad,
+                                    "init_sl": sl_px_ad,
+                                    "cur_sl": sl_px_ad,
+                                    "sl_price": sl_px_ad,
+                                    "tp_price": tp_px_ad,
+                                    "sl_dist": sl_dist_ad,
+                                    "tp_dist": round(abs(tp_px_ad - e_px_ad), 2) if tp_px_ad > 0 else round(sl_dist_ad * 2.5, 2),
+                                    "exit_sd": sl_dist_ad,
+                                    "fee_be_pts": (((spec["taker_fee"] * 2.0) * DELTA_GST_MULT * e_px_ad) + (0.04 * sl_dist_ad)),
+                                    "lots": lots_ad,
+                                    "initial_lots": lots_ad,
+                                    "unit_qty": unit_q_ad,
+                                    "leverage": acct.get_effective_leverage(sym),
+                                    "margin_usd": round(float(ex_pos.get("margin") or ((unit_q_ad * e_px_ad) / max(acct.get_effective_leverage(sym), 1))), 2),
+                                    "entry_ts": ent_ts_ad,
+                                    "entry_time_ist": fmt_ist_datetime(ent_ts_ad),
+                                    "date_ist": fmt_ist_date(ent_ts_ad),
+                                    "date_utc": datetime.fromtimestamp(ent_ts_ad, tz=timezone.utc).strftime("%Y-%m-%d"),
+                                    "hold_mins": 0,
+                                    "max_hold_mins": 360,
+                                    "peak_fav": 0.0,
+                                    "peak_bar": 0,
+                                    "stage": 0,
+                                    "stall_locked": False,
+                                    "stage_reason": "STOP_LOSS",
+                                    "sr_partial_done": False,
+                                    "rev_partial_done": False,
+                                    "active_partials": [],
+                                    "realized_gross_usd": 0.0,
+                                    "realized_fee_usd": 0.0,
+                                    "partial_tags": [],
+                                    "fee_usd": round(unit_q_ad * e_px_ad * spec["taker_fee"] * DELTA_GST_MULT, 2),
+                                    "unrealized_pnl_usd": round(float(ex_pos.get("unrealized_pnl") or 0.0), 2),
+                                    "r_multiple": 0.0,
+                                    "sl_order_id": sl_oid_ad,
+                                    "exchange_sl_price": sl_px_ad if sl_oid_ad else None,
+                                    "sl_order_lots": lots_ad,
+                                    "tp_order_ids": tp_oids_ad,
+                                    "sr1h": 2.0,
+                                    "sr_walls": [2.0, 3.0],
+                                }
+                                if not sl_oid_ad:
+                                    acct.sync_exchange_sl(sym, dir_ad, lots_ad, sl_px_ad, adopted_pos)
+                                HUB.open_positions[key] = adopted_pos
+                                HUB.save_runtime_config()
+                                print(f"[ADOPTED LIVE POS] {acct.label} {sym} {dir_ad} {lots_ad} Lots @ ${e_px_ad:.2f} | SL=${sl_px_ad:.2f} | TP=${tp_px_ad:.2f}")
                         continue
                     fill_info = fills_by_sym.get(sym)
 
@@ -5528,10 +5597,19 @@ class UnifiedStrategyEngine:
                             reason = "EXCHANGE_MAKER_TP"
                         else:
                             reason = ram_pos.get("stage_reason") or "EXCHANGE_SL"
+                        closed_entry_ts = int(ram_pos.get("entry_ts", 0))
                         self.close_position(
                             acct, ram_pos, round(float(px), 2), reason,
                             is_maker=is_mk, already_flat_on_exchange=True,
                         )
+                        # Mirror sub-second exchange SL/TP trigger onto any matching PAPER Delta account on the same trade
+                        for p_acct in list(HUB.accounts):
+                            if p_acct.broker_type == "DELTA" and not p_acct.is_live_authenticated:
+                                p_pos = HUB.open_positions.get((p_acct.id, sym))
+                                if p_pos and int(p_pos.get("entry_ts", 0)) == closed_entry_ts:
+                                    p_exit_px = float(p_pos.get("tp_price") or px) if is_mk else float(p_pos.get("cur_sl") or px)
+                                    p_reason = reason if is_mk else (p_pos.get("stage_reason") or "STOP_LOSS")
+                                    self.close_position(p_acct, p_pos, round(p_exit_px, 2), p_reason, is_maker=is_mk)
                     else:
                         ex_lots = abs(sz)
                         ram_lots_i = int(round(float(ram_pos["lots"])))
@@ -5540,6 +5618,7 @@ class UnifiedStrategyEngine:
                             is_long = ram_pos["direction"] == "LONG"
                             s_mult = 1.0 if is_long else -1.0
                             e_px = float(ram_pos["entry_price"])
+                            chart_e_px = float(ram_pos.get("chart_entry_price") or e_px)
                             exit_sd = float(ram_pos["exit_sd"])
                             cur_px = HUB.markets[sym].last_price or e_px
                             fill_px = (fill_info or {}).get("price")
@@ -5562,7 +5641,7 @@ class UnifiedStrategyEngine:
                                 )
                                 ram_pos.pop("already_filled_on_exchange", None)
                                 if p.get("stop_r") is not None:
-                                    ns = round(e_px + s_mult * float(p["stop_r"]) * exit_sd, 2)
+                                    ns = round_symbol_tick(sym, chart_e_px + s_mult * float(p["stop_r"]) * exit_sd)
                                     if (ns > ram_pos["cur_sl"] and ns < cur_px) if is_long else (ns < ram_pos["cur_sl"] and ns > cur_px):
                                         ram_pos["cur_sl"] = ns
                                         ram_pos["sl_price"] = ns
@@ -5719,6 +5798,11 @@ def fetch_latest_closed_1m_candles(symbol: str, lookback_mins: int = 6) -> List[
 
 def stream_3asset_l2_every_second():
     refresh_product_ids()
+    with HUB.lock:
+        startup_delta_accts = [a for a in HUB.accounts if a.broker_type == "DELTA" and a.is_live_authenticated]
+    for da in startup_delta_accts:
+        for sym_l in da.enabled_pairs:
+            HUB.executor.submit(da.ensure_leverage, sym_l, True)
     for sym in PAIRS:
         prime_initial_candles_for_symbol(sym)
     ENGINE.sync_all_accounts_positions()
@@ -6536,7 +6620,7 @@ class UnifiedJournalHTTPHandler(SimpleHTTPRequestHandler):
                     updated_client.fetch_balance(force=True)
                     if updated_client.is_live_authenticated:
                         for sym_l in updated_client.enabled_pairs:
-                            HUB.executor.submit(updated_client.ensure_leverage, sym_l)
+                            HUB.executor.submit(updated_client.ensure_leverage, sym_l, True)
                 if existing:
                     if existing.broker_type == "DELTA" and updated_client.broker_type != "DELTA":
                         other_deltas = [a for a in HUB.accounts if a.id != acct_id and a.broker_type == "DELTA"]
@@ -6597,7 +6681,7 @@ class UnifiedJournalHTTPHandler(SimpleHTTPRequestHandler):
                 HUB.save_runtime_config()
             if target_acct.broker_type == "DELTA" and target_acct.is_live_authenticated:
                 for sym_l in target_acct.enabled_pairs:
-                    HUB.executor.submit(target_acct.ensure_leverage, sym_l)
+                    HUB.executor.submit(target_acct.ensure_leverage, sym_l, True)
             self._send_json({"success": True, "account": target_acct.to_public_dict()})
             return
 

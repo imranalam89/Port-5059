@@ -1150,8 +1150,7 @@
             <div>
               <label for="acctDeltaEntryMode" class="field-lbl">Entry Order Execution Mode</label>
               <select id="acctDeltaEntryMode" class="select-dark mono" style="width:100%;">
-                <option value="MAKER_CHASER">MAKER CHASER (Post-Only Best Bid/Ask 2.4s &rarr; Market Fallback)</option>
-                <option value="MARKET">MARKET ORDER (Immediate Taker Execution)</option>
+                <option value="MARKET" selected>INSTANT MARKET ORDER (Immediate Execution + Exact Chart Preset SL/TP/Trail)</option>
               </select>
             </div>
             <div style="display:flex; align-items:flex-end;">
@@ -2461,7 +2460,7 @@
               : `<span class="text-cyan">$${Number(a.risk_usd || 0).toFixed(2)} RISK</span>`);
         const extraBadge = a.broker_type === 'MT5_API'
           ? ` <span class="tag-pill ${a.bridge_online ? 'green' : 'gold'}">${a.bridge_online ? 'EA ONLINE' : 'BRIDGE WAIT'}</span>`
-          : (a.broker_type === 'DELTA' ? ` <span class="tag-pill">${escHtml(a.entry_order_mode || 'MAKER_CHASER')}</span>` : '');
+          : (a.broker_type === 'DELTA' ? ` <span class="tag-pill">${escHtml(a.entry_order_mode || 'MARKET')}</span>` : '');
         const isViewing = (state.selectedAccountId === a.id) || (state.selectedAccountId === 'DEFAULT' && a.is_default && a.broker_type === 'DELTA');
 
         const curLev = Number(a.leverage || 50);
@@ -3452,7 +3451,7 @@
       document.getElementById('acctLeverage').value = a ? (a.leverage || 50) : 50;
       syncLeveragePillHighlight();
       if (document.getElementById('acctDeltaEntryMode')) {
-        document.getElementById('acctDeltaEntryMode').value = a ? (a.entry_order_mode || 'MAKER_CHASER') : 'MAKER_CHASER';
+        document.getElementById('acctDeltaEntryMode').value = 'MARKET';
       }
       document.getElementById('acctApiKey').value = '';
       document.getElementById('acctApiKey').placeholder = a ? `Current: ${a.masked_key} (leave blank to keep)` : 'API Key (Withdrawals OFF)';
@@ -3559,7 +3558,7 @@
       if (btype === 'DELTA') {
         payload.delta_account_id = document.getElementById('acctDeltaId').value.trim();
         payload.leverage = Number(document.getElementById('acctLeverage').value || 100);
-        payload.entry_order_mode = document.getElementById('acctDeltaEntryMode') ? document.getElementById('acctDeltaEntryMode').value : 'MAKER_CHASER';
+        payload.entry_order_mode = 'MARKET';
         payload.api_key = document.getElementById('acctApiKey').value.trim() || undefined;
         payload.api_secret = document.getElementById('acctApiSecret').value.trim() || undefined;
         payload.liq_guard = document.getElementById('acctLiqGuard').checked;
