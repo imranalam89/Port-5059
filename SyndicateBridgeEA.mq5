@@ -29,6 +29,104 @@ int      g_totalExecCount     = 0;
 string   g_cachedGoldSym      = "";
 string   g_cachedBtcSym       = "";
 string   g_cachedEthSym       = "";
+string   g_effectiveUrl       = "";
+string   g_effectiveToken     = "";
+int      g_repSeq             = 0;
+bool     g_usingFileRelay     = false;
+
+string CleanAsciiSymbol(string raw);
+void   ParseAndExecutePollResponse(const string &resp);
+
+//+------------------------------------------------------------------+
+//| Load auto-configured token/url from MQL5/Files/bridge_config.txt |
+//+------------------------------------------------------------------+
+void LoadAutoBridgeConfig()
+{
+   g_effectiveUrl   = InpBridgeUrl;
+   g_effectiveToken = CleanAsciiSymbol(InpBridgeToken);
+   if(FileIsExist("bridge_config.txt", 0))
+   {
+      int fh = FileOpen("bridge_config.txt", FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ);
+      if(fh != INVALID_HANDLE)
+      {
+         while(!FileIsEnding(fh))
+         {
+            string ln = FileReadString(fh);
+            StringTrimLeft(ln);
+            StringTrimRight(ln);
+            if(StringFind(ln, "TOKEN=") == 0 && StringLen(g_effectiveToken) == 0)
+               g_effectiveToken = CleanAsciiSymbol(StringSubstr(ln, 6));
+            else if(StringFind(ln, "URL=") == 0 && StringLen(ln) > 4)
+               g_effectiveUrl = StringSubstr(ln, 4);
+         }
+         FileClose(fh);
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Write report JSON via MQL5/Files local relay (zero WebRequest)   |
+//+------------------------------------------------------------------+
+bool WriteFileRelayReport(const string &jsonPayload)
+{
+   g_repSeq = (g_repSeq + 1) % 100000;
+   string fn = StringFormat("rep_%I64u_%05d.json", GetTickCount64(), g_repSeq);
+   int fh = FileOpen(fn, FILE_WRITE | FILE_TXT | FILE_ANSI);
+   if(fh == INVALID_HANDLE)
+      return false;
+   FileWriteString(fh, jsonPayload);
+   FileClose(fh);
+   g_usingFileRelay = true;
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Touch heartbeat file & consume cmd_*.json from local VPS relay   |
+//+------------------------------------------------------------------+
+bool PollFileRelayCommands()
+{
+   int hb = FileOpen("bridge_alive.txt", FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_SHARE_READ);
+   if(hb != INVALID_HANDLE)
+   {
+      FileWriteString(hb, IntegerToString((long)TimeCurrent()));
+      FileClose(hb);
+   }
+
+   string foundFiles[32];
+   int foundCount = 0;
+   string fileName = "";
+   long searchHandle = FileFindFirst("cmd_*.json", fileName, 0);
+   if(searchHandle != INVALID_HANDLE)
+   {
+      do
+      {
+         if(foundCount < 32)
+         {
+            foundFiles[foundCount] = fileName;
+            foundCount++;
+         }
+      }
+      while(FileFindNext(searchHandle, fileName));
+      FileFindClose(searchHandle);
+   }
+
+   for(int i = 0; i < foundCount; i++)
+   {
+      string fn = foundFiles[i];
+      int fh = FileOpen(fn, FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ);
+      if(fh != INVALID_HANDLE)
+      {
+         string content = "";
+         while(!FileIsEnding(fh))
+            content += FileReadString(fh) + "\n";
+         FileClose(fh);
+         FileDelete(fn, 0);
+         if(StringLen(content) > 2)
+            ParseAndExecutePollResponse(content);
+      }
+   }
+   return FileIsExist("relay_online.txt", 0);
+}
 
 //+------------------------------------------------------------------+
 //| Utility: Strip invisible Unicode / whitespace chars              |
@@ -55,7 +153,7 @@ string CleanAsciiSymbol(string raw)
 //+------------------------------------------------------------------+
 string BaseUrlClean()
 {
-   string u = InpBridgeUrl;
+   string u = (StringLen(g_effectiveUrl) > 0) ? g_effectiveUrl : InpBridgeUrl;
    StringTrimLeft(u);
    StringTrimRight(u);
    int len = StringLen(u);
@@ -65,6 +163,13 @@ string BaseUrlClean()
       len = StringLen(u);
    }
    return u;
+}
+
+string ActiveTokenClean()
+{
+   if(StringLen(g_effectiveToken) > 0)
+      return g_effectiveToken;
+   return CleanAsciiSymbol(InpBridgeToken);
 }
 
 //+------------------------------------------------------------------+
@@ -443,9 +548,12 @@ double GetMinStopDistancePrice(const string &sym)
 //+------------------------------------------------------------------+
 bool PostBridgeReport(const string &jsonPayload)
 {
-   string tok = CleanAsciiSymbol(InpBridgeToken);
+   string tok = ActiveTokenClean();
    if(StringLen(tok) == 0)
       return false;
+   if(FileIsExist("relay_online.txt", 0))
+      return WriteFileRelayReport(jsonPayload);
+
    string url = BaseUrlClean() + "/api/bridge/report?token=" + tok;
    string headers = "Content-Type: application/json\r\nX-Bridge-Token: " + tok + "\r\n";
    char postData[];
@@ -458,7 +566,9 @@ bool PostBridgeReport(const string &jsonPayload)
    ResetLastError();
    int code = WebRequest("POST", url, headers, 4000, postData, resultData, resultHeaders);
    g_lastHttpCode = code;
-   return (code == 200);
+   if(code == 200)
+      return true;
+   return WriteFileRelayReport(jsonPayload);
 }
 
 //+------------------------------------------------------------------+
@@ -501,7 +611,7 @@ void SendHeartbeatAndSpecs()
 {
    double bal  = AccountInfoDouble(ACCOUNT_BALANCE);
    double fMar = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
-   string tok  = CleanAsciiSymbol(InpBridgeToken);
+   string tok  = ActiveTokenClean();
    if(StringLen(tok) == 0)
       return;
 
@@ -726,7 +836,7 @@ void ExecuteOpenCommand(
       PrintFormat("[PORT 5059 BRIDGE] OPEN %s %s %.2f lots @ %.2f (SL=%.2f TP=%.2f)",
                   sym, direction, lots, fillPx, slPx, tpPx);
 
-      string tok = CleanAsciiSymbol(InpBridgeToken);
+      string tok = ActiveTokenClean();
       double bal  = AccountInfoDouble(ACCOUNT_BALANCE);
       double fMar = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
       string rep = "{"
@@ -861,7 +971,7 @@ void ExecuteCloseOrPartialCommand(
       int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
       double bal  = AccountInfoDouble(ACCOUNT_BALANCE);
       double fMar = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
-      string tok  = CleanAsciiSymbol(InpBridgeToken);
+      string tok  = ActiveTokenClean();
       string rep  = "{"
                     + "\"bridge_token\":\"" + JsonEscape(tok) + "\","
                     + "\"canonical_symbol\":\"" + JsonEscape(canonSym) + "\","
@@ -968,10 +1078,17 @@ void ParseAndExecutePollResponse(const string &resp)
 //+------------------------------------------------------------------+
 void PollPort5059Bridge()
 {
-   string tok = CleanAsciiSymbol(InpBridgeToken);
+   LoadAutoBridgeConfig();
+   string tok = ActiveTokenClean();
    if(StringLen(tok) == 0)
    {
       g_lastBridgeStatus = "MISSING InpBridgeToken (Paste token in EA Inputs)";
+      return;
+   }
+
+   if(PollFileRelayCommands())
+   {
+      g_lastBridgeStatus = "ONLINE via Local VPS Relay (Connected to Port 5059)";
       return;
    }
 
@@ -1056,6 +1173,7 @@ int OnInit()
    for(int i = 0; i < 32; i++)
       g_closingTickets[i] = 0;
 
+   LoadAutoBridgeConfig();
    ResolveBrokerSymbol("XAUTUSD", "");
    ResolveBrokerSymbol("BTCUSD", "");
    ResolveBrokerSymbol("ETHUSD", "");
@@ -1165,7 +1283,7 @@ void OnTradeTransaction(
    int    digits = (int)SymbolInfoInteger(dealSym, SYMBOL_DIGITS);
    double bal    = AccountInfoDouble(ACCOUNT_BALANCE);
    double fMar   = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
-   string tok    = CleanAsciiSymbol(InpBridgeToken);
+   string tok    = ActiveTokenClean();
 
    string rep = "{"
                 + "\"bridge_token\":\"" + JsonEscape(tok) + "\","
