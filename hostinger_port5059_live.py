@@ -59,9 +59,9 @@ DELTA_ENTRY_MODES = ("MAKER_CHASER", "MARKET")
 IST_OFFSET = timedelta(hours=5, minutes=30)
 
 SPECIALIST_COOLDOWN_SECS: Dict[str, Dict[str, int]] = {
-    "XAUTUSD": {"1m": 2700, "5m": 1800, "15m": 2700, "1h": 3600},
-    "BTCUSD":  {"1m": 5400, "5m": 3600, "15m": 900,  "1h": 3600},
-    "ETHUSD":  {"1m": 1800, "5m": 900,  "15m": 1800, "1h": 3600},
+    "XAUTUSD": {"1m": 2700, "5m": 1800, "15m": 2700, "30m": 3600, "1h": 3600},
+    "BTCUSD":  {"1m": 5400, "5m": 3600, "15m": 900,  "30m": 3600, "1h": 3600},
+    "ETHUSD":  {"1m": 1800, "5m": 900,  "15m": 1800, "30m": 3600, "1h": 3600},
 }
 
 PAIR_SPECS: Dict[str, Dict[str, Any]] = {
@@ -151,6 +151,12 @@ DEFAULT_PAIR_CONFIGS_BY_BROKER: Dict[str, Dict[str, Dict[str, Any]]] = {
 }
 
 
+def sanitize_broker_symbol(raw: Any, fallback: str = "") -> str:
+    """Strips invisible Unicode bidi/zero-width chars (e.g. U+2066/U+2069 pasted from MT5)."""
+    cleaned = "".join(ch for ch in str(raw or "") if 33 <= ord(ch) <= 126)
+    return cleaned or fallback
+
+
 def normalize_pair_configs(
     raw_pc: Any,
     broker_type: str,
@@ -171,7 +177,7 @@ def normalize_pair_configs(
             en = sym in enabled_pairs_fallback
         else:
             en = bool(base["enabled"])
-        b_sym = str(item.get("symbol") or base["symbol"]).strip() or base["symbol"]
+        b_sym = sanitize_broker_symbol(item.get("symbol"), base["symbol"])
         try:
             lots_v = float(item.get("lots", base["lots"]))
         except Exception:
@@ -481,9 +487,31 @@ ENV_CFG = load_env_config()
 
 
 
-# ==============================================================================
-# PORT 5059 P3 EXTENSIONS: TICK ROUNDER, 4:OWEN MACRO, 17:ATLAS HTF & 5-RULE LIQ BOX
-# ==============================================================================
+def blocked_by_round_wall(symbol: str, px: float, is_long: bool) -> bool:
+    """Exact V1 P3 Round-Number Overhead/Underfoot Wall Veto."""
+    p = float(px)
+    if symbol == "XAUTUSD":
+        step, wbuf = 100.0, 2.80
+    elif symbol == "BTCUSD":
+        step, wbuf = 1000.0, 42.0
+    else:
+        step, wbuf = 100.0, 1.75
+    if is_long:
+        nxt = math.ceil(p / step) * step
+        return 0.0 < (nxt - p) <= wbuf
+    prv = math.floor(p / step) * step
+    return 0.0 < (p - prv) <= wbuf
+
+
+def _count_distinct_touches(vals: List[float], level: float, tol: float, is_high: bool, min_sep: int = 12) -> int:
+    cnt = 0
+    last_i = -min_sep - 1
+    for idx_v, v in enumerate(vals):
+        hit = (v >= level - tol) if is_high else (v <= level + tol)
+        if hit and (idx_v - last_i) >= min_sep:
+            cnt += 1
+            last_i = idx_v
+    return cnt
 SYMBOL_TICK_MAP: Dict[str, float] = {
     "XAUTUSD": 0.01,
     "BTCUSD": 0.50,
@@ -621,147 +649,519 @@ def stream_owen_macro_loop():
         time.sleep(30.0)
 
 
-def compute_atlas_htf_and_liqbox(symbol: str, ctx: Dict[str, Any]) -> Dict[str, Any]:
-    """Computes causal 00:00 UTC PDH/PDL, PWH/PWL, Daily Hammer/Star, 30m PA & 5-Rule Liquidity Box."""
+def compute_atlas_htf_and_liqbox(symbol: str, ctx: Dict[str, Any], owen_score: float = 0.0) -> Dict[str, Any]:
+    """Exact V1 (P3_FULL_20YR_NO_HALFCUT) Causal Daily/Weekly S/R, Unbroken Daily Hammer/Star, 30m Engulfing & 5-Rule LiqBox."""
     m = HUB.markets[symbol]
     bars = list(m.bars_1m)
     c = float(ctx["c"])
     o = float(ctx["o"])
     h = float(ctx["h"])
     l = float(ctx["l"])
-    atr5 = max(float(ctx["atr_5m"]), 0.50 if symbol != "BTCUSD" else 40.0)
+    atr5 = max(float(ctx["atr_5m"]), 1.50 if symbol == "XAUTUSD" else (40.0 if symbol == "BTCUSD" else 2.50))
     ts_val = int(ctx["bar_ts"])
-    cur_day = (ts_val // 86400) * 86400
-    prev_day = cur_day - 86400
-
-    pdh, pdl, pdo, pdc = 0.0, 0.0, 0.0, 0.0
-    pwh, pwl = 0.0, 0.0
-    week_cutoff = cur_day - 7 * 86400
-    for b in bars[-min(len(bars), 12000):]:
-        bt = int(b.get("time", 0))
-        if prev_day <= bt < cur_day:
-            bh_i, bl_i, bo_i, bc_i = float(b["high"]), float(b["low"]), float(b["open"]), float(b["close"])
-            if pdo == 0.0:
-                pdo = bo_i
-            pdc = bc_i
-            pdh = max(pdh, bh_i) if pdh > 0 else bh_i
-            pdl = min(pdl, bl_i) if pdl > 0 else bl_i
-        if week_cutoff <= bt < cur_day:
-            bh_i, bl_i = float(b["high"]), float(b["low"])
-            pwh = max(pwh, bh_i) if pwh > 0 else bh_i
-            pwl = min(pwl, bl_i) if pwl > 0 else bl_i
-
-    daily_bias = 0
-    if pdh > pdl > 0:
-        drng = max(pdh - pdl, 1e-6)
-        dlw = (min(pdo, pdc) - pdl) / drng
-        duw = (pdh - max(pdo, pdc)) / drng
-        if dlw >= 0.55 and pdc >= pdo:
-            daily_bias = 1
-        elif duw >= 0.55 and pdc <= pdo:
-            daily_bias = -1
-
-    # Overhead / underfoot unbroken HTF S/R wall veto (< 0.42 * atr5)
-    res_walls = [w for w in (pdh, pwh, float(ctx["rh240"]), float(ctx["rh360"])) if w > c]
-    sup_walls = [w for w in (pdl, pwl, float(ctx["rl240"]), float(ctx["rl360"])) if 0 < w < c]
-    nearest_res = min(res_walls) if res_walls else 0.0
-    nearest_sup = max(sup_walls) if sup_walls else 0.0
-    block_long_wall = bool(nearest_res > 0 and (nearest_res - c) < 0.38 * atr5)
-    block_short_wall = bool(nearest_sup > 0 and (c - nearest_sup) < 0.38 * atr5)
-
-    # 5-Rule Consolidation Liquidity Box Sniper (tight 45-180m box + sweep & reclaim + L2 absorption + >=2.2R outer pool)
-    liq_sig = None
-    if len(bars) >= 200 and not ctx["news_lock"]:
-        box_slice = bars[-95:-5]
-        b_hi = max(float(x["high"]) for x in box_slice)
-        b_lo = min(float(x["low"]) for x in box_slice)
-        b_w = b_hi - b_lo
-        touch_tol = 0.18 * atr5
-        hi_touches = sum(1 for x in box_slice if abs(float(x["high"]) - b_hi) <= touch_tol)
-        lo_touches = sum(1 for x in box_slice if abs(float(x["low"]) - b_lo) <= touch_tol)
-        tight_ok = (0.55 * atr5) <= b_w <= (2.35 * atr5) and (hi_touches + lo_touches) >= 5
-
-        if tight_ok:
-            recent_low = min(float(x["low"]) for x in bars[-5:])
-            recent_high = max(float(x["high"]) for x in bars[-5:])
-            # Bullish Spring (swept below b_lo, closed back inside above b_lo with L2/delta support)
-            if recent_low < (b_lo - 0.08 * atr5) and c > b_lo and c > o and ctx["d5"] > 0 and ctx["l2_ratio"] >= 1.02:
-                sl_px = round_symbol_tick(symbol, recent_low - 0.22 * atr5)
-                sl_d = max(c - sl_px, PAIR_SPECS[symbol]["sl_min"])
-                outer_hi = max(float(ctx["rh240"]), float(ctx["rh360"]), pdh if pdh > c else 0.0)
-                if (outer_hi - c) >= 2.2 * sl_d:
-                    liq_sig = {
-                        "direction": "LONG",
-                        "sl_dist": round_symbol_tick(symbol, sl_d),
-                        "tp_price": front_run_htf_target(symbol, outer_hi, "LONG"),
-                        "setup_agent": "LIQ_BOX_SNIPER",
-                        "playbook": "5RULE_LIQ_BOX_SPRING",
-                        "tf": "5m",
-                    }
-            # Bearish Upthrust (swept above b_hi, closed back inside below b_hi with L2/delta supply)
-            elif recent_high > (b_hi + 0.08 * atr5) and c < b_hi and c < o and ctx["d5"] < 0 and ctx["l2_ratio"] <= 0.98:
-                sl_px = round_symbol_tick(symbol, recent_high + 0.22 * atr5)
-                sl_d = max(sl_px - c, PAIR_SPECS[symbol]["sl_min"])
-                cand_lows = [x for x in (float(ctx["rl240"]), float(ctx["rl360"]), pdl) if 0 < x < c]
-                outer_lo = min(cand_lows) if cand_lows else (c - 2.6 * sl_d)
-                if (c - outer_lo) >= 2.2 * sl_d:
-                    liq_sig = {
-                        "direction": "SHORT",
-                        "sl_dist": round_symbol_tick(symbol, sl_d),
-                        "tp_price": front_run_htf_target(symbol, outer_lo, "SHORT"),
-                        "setup_agent": "LIQ_BOX_SNIPER",
-                        "playbook": "5RULE_LIQ_BOX_UPTHRUST",
-                        "tf": "5m",
-                    }
-
-    # 17:ATLAS 30m Structural Pin-Bar / Engulfing at HTF S/R (evaluated on closed 30m boundaries :29 / :59)
-    atlas_30m_sig = None
     mins = int(ctx["mins"])
-    if liq_sig is None and mins in (0, 30) and len(bars) >= 65 and not ctx["news_lock"]:
-        b30 = bars[-30:]
-        o30, c30 = float(b30[0]["open"]), float(b30[-1]["close"])
-        h30 = max(float(x["high"]) for x in b30)
-        l30 = min(float(x["low"]) for x in b30)
-        r30 = max(h30 - l30, 1e-6)
-        lw30 = (min(o30, c30) - l30) / r30
-        uw30 = (h30 - max(o30, c30)) / r30
-        near_sup = any(abs(l30 - lv) <= 0.45 * atr5 for lv in (pdl, pwl, float(ctx["rl240"])) if lv > 0)
-        near_res = any(abs(h30 - lv) <= 0.45 * atr5 for lv in (pdh, pwh, float(ctx["rh240"])) if lv > 0)
-        if near_sup and lw30 >= 0.52 and c30 > o30 and ctx["d5"] > 0 and not block_long_wall:
-            sl_d = max(PAIR_SPECS[symbol]["sl_min"], min(PAIR_SPECS[symbol]["sl_max"], (c30 - l30) + 0.20 * atr5))
-            outer_hi = max(float(ctx["rh240"]), pdh if pdh > c30 else (c30 + 2.8 * sl_d))
-            atlas_30m_sig = {
-                "direction": "LONG",
-                "sl_dist": round_symbol_tick(symbol, sl_d),
-                "tp_price": front_run_htf_target(symbol, outer_hi, "LONG"),
-                "setup_agent": "17:ATLAS",
-                "playbook": "ATLAS_30M_HTF_PINBAR",
-                "tf": "30m",
-            }
-        elif near_res and uw30 >= 0.52 and c30 < o30 and ctx["d5"] < 0 and not block_short_wall:
-            sl_d = max(PAIR_SPECS[symbol]["sl_min"], min(PAIR_SPECS[symbol]["sl_max"], (h30 - c30) + 0.20 * atr5))
-            cand_lo = [lv for lv in (float(ctx["rl240"]), pdl) if 0 < lv < c30]
-            outer_lo = min(cand_lo) if cand_lo else (c30 - 2.8 * sl_d)
-            atlas_30m_sig = {
-                "direction": "SHORT",
-                "sl_dist": round_symbol_tick(symbol, sl_d),
-                "tp_price": front_run_htf_target(symbol, outer_lo, "SHORT"),
-                "setup_agent": "17:ATLAS",
-                "playbook": "ATLAS_30M_HTF_PINBAR",
-                "tf": "30m",
-            }
+    utc_hr = int(ctx["utc_hr"])
+    est_hr = int(ctx["est_hr"])
+    dow = int(ctx["dow"])
+    hm_utc = utc_hr * 60 + mins
+
+    # 1. Causal Completed Daily & Weekly Buckets (22:00 UTC rollover on Gold, 00:00 UTC on Crypto)
+    d_shift = 7200 if symbol == "XAUTUSD" else 0
+    cur_day_b = ((ts_val + d_shift) // 86400) * 86400
+    day_map: Dict[int, List[float]] = {}
+    sess_min_low, sess_max_high = l, h
+    for b in bars[-min(len(bars), 25000):]:
+        bt = int(b.get("time", 0))
+        bh_i, bl_i, bo_i, bc_i = float(b["high"]), float(b["low"]), float(b["open"]), float(b["close"])
+        db = ((bt + d_shift) // 86400) * 86400
+        if db < cur_day_b:
+            rec = day_map.get(db)
+            if rec is None:
+                day_map[db] = [bo_i, bh_i, bl_i, bc_i]
+            else:
+                if bh_i > rec[1]:
+                    rec[1] = bh_i
+                if bl_i < rec[2]:
+                    rec[2] = bl_i
+                rec[3] = bc_i
+        elif db == cur_day_b:
+            if bl_i < sess_min_low:
+                sess_min_low = bl_i
+            if bh_i > sess_max_high:
+                sess_max_high = bh_i
+
+    sorted_days = [day_map[k] for k in sorted(day_map.keys())]
+    n_d = len(sorted_days)
+    pdh = sorted_days[-1][1] if n_d >= 1 else float(ctx["rh360"])
+    pdl = sorted_days[-1][2] if n_d >= 1 else float(ctx["rl360"])
+    w_slice = sorted_days[-min(7, n_d):] if n_d >= 1 else []
+    pwh = max(x[1] for x in w_slice) if w_slice else pdh
+    pwl = min(x[2] for x in w_slice) if w_slice else pdl
+
+    default_datr = 45.0 if symbol == "XAUTUSD" else (1800.0 if symbol == "BTCUSD" else 95.0)
+    if n_d >= 2:
+        dc_list = [x[3] for x in sorted_days]
+        d_ema10 = _ema_series(dc_list, 10)[-1]
+        d_ema20 = _ema_series(dc_list, 20)[-1]
+        d_trs = [sorted_days[0][1] - sorted_days[0][2]]
+        for idx_d in range(1, n_d):
+            hi_d, lo_d, pc_d = sorted_days[idx_d][1], sorted_days[idx_d][2], sorted_days[idx_d - 1][3]
+            d_trs.append(max(hi_d - lo_d, abs(hi_d - pc_d), abs(lo_d - pc_d)))
+        datr = sum(d_trs[-min(14, len(d_trs)):]) / min(14, len(d_trs))
+        daily_trend_bull = (c > d_ema10) and (d_ema10 >= d_ema20)
+        daily_trend_bear = (c < d_ema10) and (d_ema10 <= d_ema20)
+    else:
+        datr = default_datr
+        daily_trend_bull = c > float(ctx["emad"])
+        daily_trend_bear = c < float(ctx["emad"])
+    datr = max(datr, 25.0 if symbol == "XAUTUSD" else (1200.0 if symbol == "BTCUSD" else 75.0))
+
+    active_d_hammer_bull = False
+    active_d_star_bear = False
+    active_d_bull_low = 0.0
+    active_d_bear_high = 0.0
+    min_body_d = 0.50 if symbol == "XAUTUSD" else (25.0 if symbol == "BTCUSD" else 1.50)
+    for idx_d in range(max(2, n_d - 3), n_d):
+        do_i, dh_i, dl_i, dc_i = sorted_days[idx_d]
+        do_p, _dh_p, _dl_p, dc_p = sorted_days[idx_d - 1]
+        rng_d = max(dh_i - dl_i, 0.10)
+        body_d = abs(dc_i - do_i)
+        lw_d = min(do_i, dc_i) - dl_i
+        uw_d = dh_i - max(do_i, dc_i)
+        cpos_d = (dc_i - dl_i) / rng_d
+        p5_lo = min(sorted_days[k][2] for k in range(max(0, idx_d - 5), idx_d))
+        p5_hi = max(sorted_days[k][1] for k in range(max(0, idx_d - 5), idx_d))
+        is_ham = (rng_d >= 0.45 * datr) and (lw_d / rng_d >= 0.42) and (lw_d >= 1.55 * max(body_d, min_body_d)) and (cpos_d >= 0.52) and (dl_i <= p5_lo + 0.35 * datr)
+        is_beng = (dc_i > do_i) and (dc_p < do_p) and (dc_i >= do_p) and ((dc_i - do_i) >= 0.85 * (do_p - dc_p)) and ((dc_i - do_i) / rng_d >= 0.48)
+        if (is_ham or is_beng) and not any(sorted_days[ck][2] <= dl_i for ck in range(idx_d + 1, n_d)):
+            if sess_min_low > dl_i:
+                active_d_hammer_bull = True
+                active_d_bull_low = dl_i
+        is_star = (rng_d >= 0.45 * datr) and (uw_d / rng_d >= 0.42) and (uw_d >= 1.55 * max(body_d, min_body_d)) and (cpos_d <= 0.48) and (dh_i >= p5_hi - 0.35 * datr)
+        is_seng = (dc_i < do_i) and (dc_p > do_p) and (dc_i <= do_p) and ((do_i - dc_i) >= 0.85 * (dc_p - do_p)) and ((do_i - dc_i) / rng_d >= 0.48)
+        if (is_star or is_seng) and not any(sorted_days[ck][1] >= dh_i for ck in range(idx_d + 1, n_d)):
+            if sess_max_high < dh_i:
+                active_d_star_bear = True
+                active_d_bear_high = dh_i
+
+    daily_bias = 1 if active_d_hammer_bull else (-1 if active_d_star_bear else 0)
+
+    # Pool of causal HTF S/R levels (5-day H/L, confirmed daily pivots, weekly H/L, 4H/6H structural extremes)
+    lvl_pool = [pdh, pdl, pwh, pwl, float(ctx["rh240"]), float(ctx["rl240"]), float(ctx["rh360"]), float(ctx["rl360"])]
+    if n_d >= 5:
+        lvl_pool.extend([max(x[1] for x in sorted_days[-5:]), min(x[2] for x in sorted_days[-5:])])
+        for pidx in range(2, n_d - 2):
+            if sorted_days[pidx][1] >= max(sorted_days[pidx - 1][1], sorted_days[pidx - 2][1], sorted_days[pidx + 1][1], sorted_days[pidx + 2][1]):
+                lvl_pool.append(sorted_days[pidx][1])
+            if sorted_days[pidx][2] <= min(sorted_days[pidx - 1][2], sorted_days[pidx - 2][2], sorted_days[pidx + 1][2], sorted_days[pidx + 2][2]):
+                lvl_pool.append(sorted_days[pidx][2])
+    lvl_pool = sorted({round(x, 2) for x in lvl_pool if x > 0})
+
+    min_sr_gap = 4.50 if symbol == "XAUTUSD" else (240.0 if symbol == "BTCUSD" else 12.0)
+    fallback_span = 110.0 if symbol == "XAUTUSD" else (4500.0 if symbol == "BTCUSD" else 180.0)
+    res_above = [x for x in lvl_pool if x >= c + min_sr_gap]
+    sup_below = [x for x in lvl_pool if x <= c - min_sr_gap]
+    next_htf_res = min(res_above) if res_above else (c + fallback_span)
+    next_htf_sup = max(sup_below) if sup_below else (c - fallback_span)
+
+    sr_prox = max(4.5, min(12.0, 0.22 * datr)) if symbol == "XAUTUSD" else (0.22 * datr)
+    near_htf_sup = any(abs(c - lv) <= sr_prox for lv in lvl_pool if lv <= c + 0.35 * sr_prox)
+    near_htf_res = any(abs(lv - c) <= sr_prox for lv in lvl_pool if lv >= c - 0.35 * sr_prox)
+
+    block_long_wall = blocked_by_round_wall(symbol, c, True)
+    block_short_wall = blocked_by_round_wall(symbol, c, False)
+
+    # 2. Causal Completed 30m Bars (exact :29 / :59 completion boundary)
+    is_m30_close = mins in (29, 59)
+    cur_30m_b = (ts_val // 1800) * 1800
+    m30_map: Dict[int, List[float]] = {}
+    for b in bars[-min(len(bars), 3600):]:
+        bt = int(b.get("time", 0))
+        b30_t = (bt // 1800) * 1800
+        if b30_t < cur_30m_b or (is_m30_close and b30_t == cur_30m_b):
+            bh_i, bl_i, bo_i, bc_i = float(b["high"]), float(b["low"]), float(b["open"]), float(b["close"])
+            rec30 = m30_map.get(b30_t)
+            if rec30 is None:
+                m30_map[b30_t] = [bo_i, bh_i, bl_i, bc_i]
+            else:
+                if bh_i > rec30[1]:
+                    rec30[1] = bh_i
+                if bl_i < rec30[2]:
+                    rec30[2] = bl_i
+                rec30[3] = bc_i
+
+    m30_list = [m30_map[k] for k in sorted(m30_map.keys())]
+    sw3_l30_prev, sw3_h30_prev, atr30_cur = 0.0, 0.0, atr5 * 2.2
+    if len(m30_list) >= 4:
+        tr30_list = [m30_list[0][1] - m30_list[0][2]]
+        for k_i in range(1, len(m30_list)):
+            tr30_list.append(max(m30_list[k_i][1] - m30_list[k_i][2], abs(m30_list[k_i][1] - m30_list[k_i - 1][3]), abs(m30_list[k_i][2] - m30_list[k_i - 1][3])))
+        atr30_cur = sum(tr30_list[-min(14, len(tr30_list)):]) / min(14, len(tr30_list))
+        # Previous 3 completed 30m bars before current k30
+        prev3 = m30_list[-4:-1]
+        sw3_l30_prev = min(x[2] for x in prev3)
+        sw3_h30_prev = max(x[1] for x in prev3)
+
+    # 3. Exact 17:ATLAS 30m Base-Launch Engulfing Sniper (evaluated strictly at :29 / :59)
+    atlas_30m_sig = None
+    spec_cds = ctx.get("specialist_cd_until") or {}
+    atlas_cd_ok = ts_val >= int(spec_cds.get("17:ATLAS|30m", 0))
+    if is_m30_close and atlas_cd_ok and len(m30_list) >= 7 and not ctx["news_lock"]:
+        sess_30m_ok = True
+        if symbol == "XAUTUSD":
+            ist_m = (hm_utc + 330) % 1440
+            in_asia_5_10 = 300 <= ist_m <= 600
+            in_lon_ny = 750 <= ist_m <= 1380
+            if dow == 5 or (dow == 6 and hm_utc < 22 * 60 + 30) or (dow == 4 and hm_utc >= 19 * 60):
+                sess_30m_ok = False
+            elif (20 * 60 + 45) <= hm_utc <= (22 * 60 + 15) or float(ctx["spread"]) > 0.60 or not (in_asia_5_10 or in_lon_ny):
+                sess_30m_ok = False
+        if sess_30m_ok:
+            bo, bh, bl, bc = m30_list[-1]
+            po, ph, pl, pc = m30_list[-2]
+            c30_arr = [x[3] for x in m30_list]
+            e20_30 = _ema_series(c30_arr, 20)[-1]
+            e50_30 = _ema_series(c30_arr, 50)[-1]
+            box5_prev = m30_list[-6:-1]
+            b5_h = max(x[1] for x in box5_prev)
+            b5_l = min(x[2] for x in box5_prev)
+            rng30 = max(bh - bl, 0.10 if symbol == "XAUTUSD" else 0.50)
+            body30 = abs(bc - bo)
+            prev_b30 = abs(pc - po)
+
+            if symbol == "XAUTUSD":
+                eff_a30 = max(atr30_cur, 0.22 * datr, 6.0)
+                near_base = abs(bo - e20_30) <= 0.95 * eff_a30
+                bull_eng = (
+                    near_base and (bc > bo) and (bc > ph) and (body30 / rng30 >= 0.52)
+                    and (0.35 * eff_a30 <= rng30 <= 1.65 * eff_a30) and ((bh - bc) / rng30 <= 0.26) and (bc >= e20_30)
+                    and (((pc <= po) and (bo <= pc + 0.20 * eff_a30) and (body30 >= 1.05 * max(prev_b30, 0.35))) or ((bc > b5_h) and ((b5_h - b5_l) <= 1.65 * eff_a30)))
+                )
+                bear_eng = (
+                    near_base and (bc < bo) and (bc < pl) and (body30 / rng30 >= 0.52)
+                    and (0.35 * eff_a30 <= rng30 <= 1.65 * eff_a30) and ((bc - bl) / rng30 <= 0.26) and (bc <= e20_30)
+                    and (((pc >= po) and (bo >= pc - 0.20 * eff_a30) and (body30 >= 1.05 * max(prev_b30, 0.35))) or ((bc < b5_l) and ((b5_h - b5_l) <= 1.65 * eff_a30)))
+                )
+                htf_l = active_d_hammer_bull or (near_htf_sup and (daily_trend_bull or e20_30 >= e50_30) and not active_d_star_bear) or (daily_trend_bull and e20_30 > e50_30 and c > float(ctx["ema200"]) and not active_d_star_bear)
+                htf_s = active_d_star_bear or (near_htf_res and (daily_trend_bear or e20_30 <= e50_30) and not active_d_hammer_bull) or (daily_trend_bear and e20_30 < e50_30 and c < float(ctx["ema200"]) and not active_d_hammer_bull)
+                flow_l = (float(ctx["l2_ratio"]) >= 1.01) and (ctx["d5"] > 0 or ctx["d15"] > 0) and (ctx["vz"] >= -0.05)
+                flow_s = (float(ctx["l2_ratio"]) <= 0.99) and (ctx["d5"] < 0 or ctx["d15"] < 0) and (ctx["vz"] >= -0.05)
+                if bull_eng and htf_l and flow_l:
+                    sl_d = round_symbol_tick(symbol, max(4.50, min(20.00, (bc - min(bl, pl)) + 0.60)))
+                    if (next_htf_res - bc) >= max(2.0 * sl_d, 14.0):
+                        raw_tp = next_htf_res if next_htf_res >= (bc + 5.5 * sl_d) else (bc + 8.5 * sl_d)
+                        atlas_30m_sig = {
+                            "direction": "LONG", "sl_dist": sl_d, "tp_price": front_run_htf_target(symbol, raw_tp, "LONG"),
+                            "setup_agent": "17:ATLAS", "playbook": "ATLAS_30M_ENGULF_HTF", "tf": "30m", "is_atlas": True,
+                        }
+                elif bear_eng and htf_s and flow_s:
+                    sl_d = round_symbol_tick(symbol, max(4.50, min(20.00, (max(bh, ph) - bc) + 0.60)))
+                    if (bc - next_htf_sup) >= max(2.0 * sl_d, 14.0):
+                        raw_tp = next_htf_sup if next_htf_sup <= (bc - 5.5 * sl_d) else (bc - 8.5 * sl_d)
+                        atlas_30m_sig = {
+                            "direction": "SHORT", "sl_dist": sl_d, "tp_price": front_run_htf_target(symbol, raw_tp, "SHORT"),
+                            "setup_agent": "17:ATLAS", "playbook": "ATLAS_30M_ENGULF_HTF", "tf": "30m", "is_atlas": True,
+                        }
+            else:
+                eff_a30 = max(atr30_cur, 0.20 * datr)
+                near_base = abs(bo - e20_30) <= 0.95 * eff_a30
+                bull_eng = (
+                    near_base and (bc > bo) and (bc > ph) and (body30 / rng30 >= 0.54)
+                    and (0.40 * eff_a30 <= rng30 <= 1.65 * eff_a30) and ((bh - bc) / rng30 <= 0.24) and (bc >= e20_30)
+                    and (((pc <= po) and (bo <= pc + 0.20 * eff_a30) and (body30 >= 1.08 * max(prev_b30, 0.1))) or ((bc > b5_h) and ((b5_h - b5_l) <= 1.60 * eff_a30)))
+                )
+                bear_eng = (
+                    near_base and (bc < bo) and (bc < pl) and (body30 / rng30 >= 0.54)
+                    and (0.40 * eff_a30 <= rng30 <= 1.65 * eff_a30) and ((bc - bl) / rng30 <= 0.24) and (bc <= e20_30)
+                    and (((pc >= po) and (bo >= pc - 0.20 * eff_a30) and (body30 >= 1.08 * max(prev_b30, 0.1))) or ((bc < b5_l) and ((b5_h - b5_l) <= 1.60 * eff_a30)))
+                )
+                htf_l = active_d_hammer_bull or (near_htf_sup and (daily_trend_bull or e20_30 >= e50_30) and not active_d_star_bear)
+                htf_s = active_d_star_bear or (near_htf_res and (daily_trend_bear or e20_30 <= e50_30) and not active_d_hammer_bull)
+                flow_l = (float(ctx["l2_ratio"]) >= 1.03) and (ctx["d5"] > 0) and (ctx["d15"] > 0) and (ctx["vz"] >= 0.08)
+                flow_s = (float(ctx["l2_ratio"]) <= 0.97) and (ctx["d5"] < 0) and (ctx["d15"] < 0) and (ctx["vz"] >= 0.08)
+                sl_lo_b, sl_hi_b = (165.0, 950.0) if symbol == "BTCUSD" else (11.0, 42.0)
+                if bull_eng and htf_l and flow_l:
+                    sl_d = round_symbol_tick(symbol, max(sl_lo_b, min(sl_hi_b, (bc - min(bl, pl)) * 1.04)))
+                    if (next_htf_res - bc) >= 2.2 * sl_d:
+                        raw_tp = next_htf_res if next_htf_res >= (bc + 6.0 * sl_d) else (bc + 9.5 * sl_d)
+                        atlas_30m_sig = {
+                            "direction": "LONG", "sl_dist": sl_d, "tp_price": front_run_htf_target(symbol, raw_tp, "LONG"),
+                            "setup_agent": "17:ATLAS", "playbook": "ATLAS_30M_ENGULF_HTF", "tf": "30m", "is_atlas": True,
+                        }
+                elif bear_eng and htf_s and flow_s:
+                    sl_d = round_symbol_tick(symbol, max(sl_lo_b, min(sl_hi_b, (max(bh, ph) - bc) * 1.04)))
+                    if (bc - next_htf_sup) >= 2.2 * sl_d:
+                        raw_tp = next_htf_sup if next_htf_sup <= (bc - 6.0 * sl_d) else (bc - 9.5 * sl_d)
+                        atlas_30m_sig = {
+                            "direction": "SHORT", "sl_dist": sl_d, "tp_price": front_run_htf_target(symbol, raw_tp, "SHORT"),
+                            "setup_agent": "17:ATLAS", "playbook": "ATLAS_30M_ENGULF_HTF", "tf": "30m", "is_atlas": True,
+                        }
+
+    # 4. Exact V1 5-Rule Consolidation Liquidity-Box Sniper (strictly 5m closes mins % 5 == 4 + 25m cooldown + >=3 distinct EQH/EQL)
+    liq_sig = None
+    if (mins % 5 == 4) and len(bars) >= 260 and not ctx["news_lock"] and (ts_val - m.last_liq_sig_ts) >= 1500:
+        b5_slice = bars[-5:]
+        o5 = float(b5_slice[0]["open"])
+        h5 = max(float(x["high"]) for x in b5_slice)
+        l5 = min(float(x["low"]) for x in b5_slice)
+        body5 = max(abs(c - o5), 0.25 if symbol != "BTCUSD" else 5.0)
+        lw5 = (min(o5, c) - l5) / body5
+        uw5 = (h5 - max(o5, c)) / body5
+        b_rec_5m = (c > o5 and (c - o5) >= 0.35 * max(h5 - l5, 0.2)) or (lw5 >= 1.25 and c >= o)
+        s_rec_5m = (c < o5 and (o5 - c) >= 0.35 * max(h5 - l5, 0.2)) or (uw5 >= 1.25 and c <= o)
+
+        liq_sess_ok = True
+        if symbol == "XAUTUSD":
+            in_ldn_ny_kz = (6 * 60 + 45) <= hm_utc <= (17 * 60 + 45)
+            if dow == 5 or (dow == 6 and hm_utc < 22 * 60 + 15) or (dow == 4 and hm_utc >= 19 * 60 + 30):
+                liq_sess_ok = False
+            elif (20 * 60 + 45) <= hm_utc <= (22 * 60 + 15) or float(ctx["spread"]) > 0.50:
+                liq_sess_ok = False
+            elif (not in_ldn_ny_kz) and not (active_d_hammer_bull or active_d_star_bear):
+                liq_sess_ok = False
+
+        if liq_sess_ok:
+            win_list = (90, 150) if symbol == "XAUTUSD" else (120, 240)
+            for win_len in win_list:
+                w_bars = bars[-(4 + win_len):-4]
+                if len(w_bars) < win_len:
+                    continue
+                h_win = [float(x["high"]) for x in w_bars]
+                l_win = [float(x["low"]) for x in w_bars]
+                c_win = [float(x["close"]) for x in w_bars]
+                box_hi, box_lo = max(h_win), min(l_win)
+                box_w = box_hi - box_lo
+
+                if symbol == "XAUTUSD":
+                    if not (6.50 <= box_w <= min(18.50, 0.40 * datr)):
+                        continue
+                    in_core = sum(1 for cv in c_win if (box_lo + 0.08 * box_w) <= cv <= (box_hi - 0.08 * box_w)) / len(c_win)
+                    if in_core < 0.68:
+                        continue
+                    tol = max(0.60, 0.12 * box_w)
+                    if (l5 <= box_lo - 0.50) and (h5 <= box_hi - 0.40) and (box_lo + 0.30 <= c <= box_lo + 0.35 * box_w) and b_rec_5m and (c >= ctx["ema9"] - 0.30):
+                        if _count_distinct_touches(h_win, box_hi, tol, True, 12) >= 3:
+                            flow_ok = (ctx["l2_ratio"] >= 1.06) and (ctx["d5"] > 0) and (ctx["d15"] > 0 or ctx["b_abs"]) and (ctx["vz"] >= 0.10)
+                            trend_ok = ((ctx["ema50"] > ctx["ema200"] and c >= ctx["ema50"] - 3.5) or active_d_hammer_bull or (near_htf_sup and owen_score >= 0.30)) and (not active_d_star_bear or (active_d_bear_high - c > 15.0))
+                            if flow_ok and trend_ok and not block_long_wall:
+                                buf_pts = max(0.80, min(1.75, 0.28 * atr5))
+                                sl_d = round_symbol_tick(symbol, max(3.20, min(6.80, (c - l5) + buf_pts)))
+                                liq_tgt = round_symbol_tick(symbol, box_hi + 0.35)
+                                if (liq_tgt - c) >= max(2.40 * sl_d, 8.00):
+                                    raw_tp = next_htf_res if next_htf_res >= (c + 4.8 * sl_d) else (c + 6.5 * sl_d)
+                                    liq_sig = {
+                                        "direction": "LONG", "sl_dist": sl_d, "exit_sd": round_symbol_tick(symbol, max(sl_d, sl_d / 0.85)),
+                                        "tp_price": front_run_htf_target(symbol, raw_tp, "LONG"), "liq_target_px": liq_tgt,
+                                        "box_mid_px": round(0.5 * (box_hi + box_lo), 2), "setup_agent": "5:LEO_x_7:NINA",
+                                        "playbook": f"LIQ_BOX_SNIPER_{win_len}M", "tf": "5m", "is_liq_box": True,
+                                    }
+                                    break
+                    if (h5 >= box_hi + 0.50) and (l5 >= box_lo + 0.40) and (box_hi - 0.35 * box_w <= c <= box_hi - 0.30) and s_rec_5m and (c <= ctx["ema9"] + 0.30):
+                        if _count_distinct_touches(l_win, box_lo, tol, False, 12) >= 3:
+                            flow_ok = (ctx["l2_ratio"] <= 0.94) and (ctx["d5"] < 0) and (ctx["d15"] < 0 or ctx["s_abs"]) and (ctx["vz"] >= 0.10)
+                            trend_ok = ((ctx["ema50"] < ctx["ema200"] and c <= ctx["ema50"] + 3.5) or active_d_star_bear or (near_htf_res and owen_score <= -0.30)) and (not active_d_hammer_bull or (c - active_d_bull_low > 15.0))
+                            if flow_ok and trend_ok and not block_short_wall:
+                                buf_pts = max(0.80, min(1.75, 0.28 * atr5))
+                                sl_d = round_symbol_tick(symbol, max(3.20, min(6.80, (h5 - c) + buf_pts)))
+                                liq_tgt = round_symbol_tick(symbol, box_lo - 0.35)
+                                if (c - liq_tgt) >= max(2.40 * sl_d, 8.00):
+                                    raw_tp = next_htf_sup if next_htf_sup <= (c - 4.8 * sl_d) else (c - 6.5 * sl_d)
+                                    liq_sig = {
+                                        "direction": "SHORT", "sl_dist": sl_d, "exit_sd": round_symbol_tick(symbol, max(sl_d, sl_d / 0.85)),
+                                        "tp_price": front_run_htf_target(symbol, raw_tp, "SHORT"), "liq_target_px": liq_tgt,
+                                        "box_mid_px": round(0.5 * (box_hi + box_lo), 2), "setup_agent": "5:LEO_x_7:NINA",
+                                        "playbook": f"LIQ_BOX_SNIPER_{win_len}M", "tf": "5m", "is_liq_box": True,
+                                    }
+                                    break
+                elif symbol == "BTCUSD":
+                    if not (420.0 <= box_w <= min(2000.0, 0.38 * datr)):
+                        continue
+                    in_core = sum(1 for cv in c_win if (box_lo + 0.08 * box_w) <= cv <= (box_hi - 0.08 * box_w)) / len(c_win)
+                    if in_core < 0.68:
+                        continue
+                    tol = max(35.0, 0.12 * box_w)
+                    if (l5 <= box_lo - 40.0) and (h5 <= box_hi - 35.0) and (box_lo + 20.0 <= c <= box_lo + 0.34 * box_w) and b_rec_5m and (c >= ctx["ema9"] - 25.0):
+                        if _count_distinct_touches(h_win, box_hi, tol, True, 15) >= 3:
+                            flow_ok = (ctx["l2_ratio"] >= 1.06) and (ctx["d5"] > 0) and (ctx["d15"] > 0) and (ctx["vz"] >= 0.15)
+                            trend_ok = ((ctx["ema50"] > ctx["ema200"] and c >= ctx["ema200"] - 180.0) or active_d_hammer_bull) and (not active_d_star_bear)
+                            if flow_ok and trend_ok and not block_long_wall:
+                                sl_d = round_symbol_tick(symbol, max(175.0, min(480.0, (c - l5) + max(45.0, 0.28 * atr5))))
+                                liq_tgt = round_symbol_tick(symbol, box_hi + 25.0)
+                                if (liq_tgt - c) >= max(2.40 * sl_d, 550.0):
+                                    raw_tp = next_htf_res if next_htf_res >= (c + 5.5 * sl_d) else (c + 8.5 * sl_d)
+                                    liq_sig = {
+                                        "direction": "LONG", "sl_dist": sl_d, "exit_sd": round_symbol_tick(symbol, max(sl_d, 380.0)),
+                                        "tp_price": front_run_htf_target(symbol, raw_tp, "LONG"), "liq_target_px": liq_tgt,
+                                        "box_mid_px": round(0.5 * (box_hi + box_lo), 2), "setup_agent": "5:LEO_x_7:NINA",
+                                        "playbook": f"LIQ_BOX_SNIPER_{win_len}M", "tf": "5m", "is_liq_box": True,
+                                    }
+                                    break
+                    if (h5 >= box_hi + 40.0) and (l5 >= box_lo + 35.0) and (box_hi - 0.34 * box_w <= c <= box_hi - 20.0) and s_rec_5m and (c <= ctx["ema9"] + 25.0):
+                        if _count_distinct_touches(l_win, box_lo, tol, False, 15) >= 3:
+                            flow_ok = (ctx["l2_ratio"] <= 0.94) and (ctx["d5"] < 0) and (ctx["d15"] < 0) and (ctx["vz"] >= 0.15)
+                            trend_ok = ((ctx["ema50"] < ctx["ema200"] and c <= ctx["ema200"] + 180.0) or active_d_star_bear) and (not active_d_hammer_bull)
+                            if flow_ok and trend_ok and not block_short_wall:
+                                sl_d = round_symbol_tick(symbol, max(175.0, min(480.0, (h5 - c) + max(45.0, 0.28 * atr5))))
+                                liq_tgt = round_symbol_tick(symbol, box_lo - 25.0)
+                                if (c - liq_tgt) >= max(2.40 * sl_d, 550.0):
+                                    raw_tp = next_htf_sup if next_htf_sup <= (c - 5.5 * sl_d) else (c - 8.5 * sl_d)
+                                    liq_sig = {
+                                        "direction": "SHORT", "sl_dist": sl_d, "exit_sd": round_symbol_tick(symbol, max(sl_d, 380.0)),
+                                        "tp_price": front_run_htf_target(symbol, raw_tp, "SHORT"), "liq_target_px": liq_tgt,
+                                        "box_mid_px": round(0.5 * (box_hi + box_lo), 2), "setup_agent": "5:LEO_x_7:NINA",
+                                        "playbook": f"LIQ_BOX_SNIPER_{win_len}M", "tf": "5m", "is_liq_box": True,
+                                    }
+                                    break
+                else:
+                    if not (24.0 <= box_w <= min(115.0, 0.58 * datr)):
+                        continue
+                    in_core = sum(1 for cv in c_win if (box_lo + 0.08 * box_w) <= cv <= (box_hi - 0.08 * box_w)) / len(c_win)
+                    if in_core < 0.68:
+                        continue
+                    tol = max(1.50, 0.12 * box_w)
+                    if (l5 <= box_lo - 1.50) and (h5 <= box_hi - 1.20) and (box_lo + 0.80 <= c <= box_lo + 0.34 * box_w) and b_rec_5m and (c >= ctx["ema9"] - 1.0):
+                        if _count_distinct_touches(h_win, box_hi, tol, True, 15) >= 3:
+                            flow_ok = (ctx["l2_ratio"] >= 1.08) and (ctx["d5"] > 0) and (ctx["d15"] > 0) and (ctx["vz"] >= 0.20) and (owen_score >= 0.25)
+                            trend_ok = ((ctx["ema50"] > ctx["ema200"] and c >= ctx["ema200"] - 8.0) or active_d_hammer_bull) and (not active_d_star_bear)
+                            if flow_ok and trend_ok and not block_long_wall:
+                                sl_d = round_symbol_tick(symbol, max(11.5, min(26.0, (c - l5) + max(1.80, 0.28 * atr5))))
+                                liq_tgt = round_symbol_tick(symbol, box_hi + 1.00)
+                                if (liq_tgt - c) >= max(2.40 * sl_d, 26.0):
+                                    raw_tp = next_htf_res if next_htf_res >= (c + 5.5 * sl_d) else (c + 8.5 * sl_d)
+                                    liq_sig = {
+                                        "direction": "LONG", "sl_dist": sl_d, "exit_sd": sl_d,
+                                        "tp_price": front_run_htf_target(symbol, raw_tp, "LONG"), "liq_target_px": liq_tgt,
+                                        "box_mid_px": round(0.5 * (box_hi + box_lo), 2), "setup_agent": "5:LEO_x_7:NINA",
+                                        "playbook": f"LIQ_BOX_SNIPER_{win_len}M", "tf": "5m", "is_liq_box": True,
+                                    }
+                                    break
+                    if (h5 >= box_hi + 1.50) and (l5 >= box_lo + 1.20) and (box_hi - 0.34 * box_w <= c <= box_hi - 0.80) and s_rec_5m and (c <= ctx["ema9"] + 1.0):
+                        if _count_distinct_touches(l_win, box_lo, tol, False, 15) >= 3:
+                            flow_ok = (ctx["l2_ratio"] <= 0.92) and (ctx["d5"] < 0) and (ctx["d15"] < 0) and (ctx["vz"] >= 0.20) and (owen_score <= -0.25)
+                            trend_ok = ((ctx["ema50"] < ctx["ema200"] and c <= ctx["ema200"] + 8.0) or active_d_star_bear) and (not active_d_hammer_bull)
+                            if flow_ok and trend_ok and not block_short_wall:
+                                sl_d = round_symbol_tick(symbol, max(11.5, min(26.0, (h5 - c) + max(1.80, 0.28 * atr5))))
+                                liq_tgt = round_symbol_tick(symbol, box_lo - 1.00)
+                                if (c - liq_tgt) >= max(2.40 * sl_d, 26.0):
+                                    raw_tp = next_htf_sup if next_htf_sup <= (c - 5.5 * sl_d) else (c - 8.5 * sl_d)
+                                    liq_sig = {
+                                        "direction": "SHORT", "sl_dist": sl_d, "exit_sd": sl_d,
+                                        "tp_price": front_run_htf_target(symbol, raw_tp, "SHORT"), "liq_target_px": liq_tgt,
+                                        "box_mid_px": round(0.5 * (box_hi + box_lo), 2), "setup_agent": "5:LEO_x_7:NINA",
+                                        "playbook": f"LIQ_BOX_SNIPER_{win_len}M", "tf": "5m", "is_liq_box": True,
+                                    }
+                                    break
+            if liq_sig is not None:
+                m.last_liq_sig_ts = ts_val
+
+    # 5. Live 5-Vote Bear/Bull Reversal Counters & Flow Flags for V1 P3 Exit Engine
+    b_mss_v = bool(ctx["b_mss"]) if symbol == "XAUTUSD" else bool(ctx["b_mss_5b"])
+    s_mss_v = bool(ctx["s_mss"]) if symbol == "XAUTUSD" else bool(ctx["s_mss_5b"])
+    vz_v = float(ctx["vz"]) if symbol == "XAUTUSD" else float(ctx["vol_z_30"])
+    bear_votes = (
+        int(c < o and (ctx["uw"] >= 1.15 or ctx["bear_disp"]))
+        + int(ctx["d5"] < 0 and ctx["d15"] < 0)
+        + int(ctx["l2_ratio"] <= 0.88)
+        + int(s_mss_v and c < ctx["ema15"])
+        + int(vz_v >= 1.15 and c < o)
+    )
+    bull_votes = (
+        int(c > o and (ctx["lw"] >= 1.15 or ctx["bull_disp"]))
+        + int(ctx["d5"] > 0 and ctx["d15"] > 0)
+        + int(ctx["l2_ratio"] >= 1.12)
+        + int(b_mss_v and c > ctx["ema15"])
+        + int(vz_v >= 1.15 and c > o)
+    )
+    bull_flow_ok = (int(c >= ctx["ema15"]) + int(ctx["d15"] >= 0) + int(ctx["l2_ratio"] >= 0.99)) >= 2
+    bear_flow_ok = (int(c <= ctx["ema15"]) + int(ctx["d15"] <= 0) + int(ctx["l2_ratio"] <= 1.01)) >= 2
+    sw60_bars = bars[-min(len(bars), 60):]
+    sw60_l = min(float(x["low"]) for x in sw60_bars) if sw60_bars else l
+    sw60_h = max(float(x["high"]) for x in sw60_bars) if sw60_bars else h
 
     return {
-        "pdh": pdh,
-        "pdl": pdl,
-        "pwh": pwh,
-        "pwl": pwl,
+        "pdh": pdh, "pdl": pdl, "pwh": pwh, "pwl": pwl,
+        "datr": datr,
         "daily_bias": daily_bias,
+        "active_d_hammer_bull": active_d_hammer_bull,
+        "active_d_star_bear": active_d_star_bear,
+        "active_d_bull_low": active_d_bull_low,
+        "active_d_bear_high": active_d_bear_high,
+        "next_htf_res": next_htf_res,
+        "next_htf_sup": next_htf_sup,
+        "near_htf_sup": near_htf_sup,
+        "near_htf_res": near_htf_res,
         "block_long_wall": block_long_wall,
         "block_short_wall": block_short_wall,
+        "is_m30_close": is_m30_close,
+        "atr30": atr30_cur,
+        "sw3_l30_prev": sw3_l30_prev,
+        "sw3_h30_prev": sw3_h30_prev,
+        "bear_votes": bear_votes,
+        "bull_votes": bull_votes,
+        "bull_flow_ok": bull_flow_ok,
+        "bear_flow_ok": bear_flow_ok,
+        "sw60_l": sw60_l,
+        "sw60_h": sw60_h,
         "liq_sig": liq_sig,
         "atlas_30m_sig": atlas_30m_sig,
     }
+
+
+def enrich_desk_liq_magnet(symbol: str, sig: Dict[str, Any], ctx: Dict[str, Any], datr: float):
+    """Exact V1 P3 Consolidation-Box Liquidity Magnet Enrichment onto Desk Sweep Setups."""
+    bars = list(HUB.markets[symbol].bars_1m)
+    if len(bars) < 255:
+        return
+    ag_pb = f"{sig.get('setup_agent', '')} {sig.get('playbook', '')}"
+    epx = float(ctx["c"])
+    sld = float(sig["sl_dist"])
+    is_l = sig["direction"] == "LONG"
+
+    if symbol == "XAUTUSD":
+        if any(tok in ag_pb for tok in ("JUDAS", "NINA", "2H_SWEEP")):
+            bh_120, bl_120 = float(ctx["rh120"]), float(ctx["rl120"])
+            bw_120 = bh_120 - bl_120
+            if 6.0 <= bw_120 <= 20.0:
+                if is_l and (epx <= bl_120 + 0.35 * bw_120) and ((bh_120 - epx) >= 2.2 * sld):
+                    sig["liq_target_px"] = round_symbol_tick(symbol, bh_120 + 0.30)
+                    sig["box_mid_px"] = round(0.5 * (bh_120 + bl_120), 2)
+                elif (not is_l) and (epx >= bh_120 - 0.35 * bw_120) and ((epx - bl_120) >= 2.2 * sld):
+                    sig["liq_target_px"] = round_symbol_tick(symbol, bl_120 - 0.30)
+                    sig["box_mid_px"] = round(0.5 * (bh_120 + bl_120), 2)
+    elif symbol == "BTCUSD":
+        if any(tok in ag_pb for tok in ("JUDAS", "TRAP", "NINA", "SAM", "MAYA")):
+            for w_len, bh_v, bl_v in ((120, float(ctx["rh120"]), float(ctx["rl120"])), (240, float(ctx["rh240"]), float(ctx["rl240"]))):
+                bw = bh_v - bl_v
+                if 380.0 <= bw <= min(2100.0, 0.38 * datr):
+                    tol_b = max(35.0, 0.13 * bw)
+                    w_slice = bars[-(1 + w_len):-1]
+                    if is_l and (epx <= bl_v + 0.34 * bw) and ((bh_v - epx) >= 2.20 * sld):
+                        if _count_distinct_touches([float(x["high"]) for x in w_slice], bh_v, tol_b, True, 12) >= 2:
+                            sig["liq_target_px"] = round_symbol_tick(symbol, bh_v + 20.0)
+                            sig["box_mid_px"] = round(0.5 * (bh_v + bl_v), 2)
+                            break
+                    elif (not is_l) and (epx >= bh_v - 0.34 * bw) and ((epx - bl_v) >= 2.20 * sld):
+                        if _count_distinct_touches([float(x["low"]) for x in w_slice], bl_v, tol_b, False, 12) >= 2:
+                            sig["liq_target_px"] = round_symbol_tick(symbol, bl_v - 20.0)
+                            sig["box_mid_px"] = round(0.5 * (bh_v + bl_v), 2)
+                            break
+    else:
+        if any(tok in ag_pb for tok in ("LEO", "NINA", "SAM", "MAYA", "TRAP", "SWEEP", "ABSORPTION", "CVD")):
+            for w_len, bh_v, bl_v in ((120, float(ctx["rh120"]), float(ctx["rl120"])), (240, float(ctx["rh240"]), float(ctx["rl240"]))):
+                bw = bh_v - bl_v
+                if 24.0 <= bw <= min(115.0, 0.58 * datr):
+                    tol_b = max(1.50, 0.13 * bw)
+                    w_slice = bars[-(1 + w_len):-1]
+                    if is_l and (epx <= bl_v + 0.34 * bw) and ((bh_v - epx) >= 1.85 * sld):
+                        if _count_distinct_touches([float(x["high"]) for x in w_slice], bh_v, tol_b, True, 12) >= 2:
+                            sig["liq_target_px"] = round_symbol_tick(symbol, bh_v + 0.80)
+                            sig["box_mid_px"] = round(0.5 * (bh_v + bl_v), 2)
+                            break
+                    elif (not is_l) and (epx >= bh_v - 0.34 * bw) and ((epx - bl_v) >= 1.85 * sld):
+                        if _count_distinct_touches([float(x["low"]) for x in w_slice], bl_v, tol_b, False, 12) >= 2:
+                            sig["liq_target_px"] = round_symbol_tick(symbol, bl_v - 0.80)
+                            sig["box_mid_px"] = round(0.5 * (bh_v + bl_v), 2)
+                            break
 
 
 # ==============================================================================
@@ -1254,11 +1654,14 @@ class MultiBrokerAccountClient:
         if self.broker_type != "DELTA" or not self.is_live_authenticated:
             return
         pid = PAIR_SPECS[symbol]["product_id"]
-        open_res = self.request("GET", f"/v2/orders?product_id={pid}&states=open,pending", tag=f"SWEEP_GET_{symbol}")
+        open_res = self.request("GET", f"/v2/orders?product_ids={pid}&states=open,pending", tag=f"SWEEP_GET_{symbol}")
         if not open_res.get("success"):
             self._audit_delta_log("SWEEP_ERR", symbol, 0.0, False, 0, f"[{sweep_ctx}] Failed listing orders: {open_res.get('error', 'Unknown')}")
             return
-        orders = open_res.get("result") or []
+        orders = [
+            o for o in (open_res.get("result") or [])
+            if isinstance(o, dict) and (int(o.get("product_id") or 0) == pid or str(o.get("product_symbol") or "") == symbol)
+        ]
         if not orders:
             return
         swept_desc = []
@@ -1890,6 +2293,7 @@ class PairRamBuffer:
         self.last_ctx: Optional[Dict[str, Any]] = None
         self.cooldown_until_ts: int = 0
         self.specialist_cd_until: Dict[str, int] = {}
+        self.last_liq_sig_ts: int = 0
 
     def finalize_l2_minute(self, min_ts: int, persist_disk: bool = True) -> Optional[Dict[str, Any]]:
         if min_ts <= 0 or not self.cur_l2_samples:
@@ -1983,6 +2387,7 @@ class UnifiedFloorHub:
         self.markets: Dict[str, PairRamBuffer] = {s: PairRamBuffer(s) for s in PAIRS}
         self.accounts: List[MultiBrokerAccountClient] = []
         self.open_positions: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self.opening_inflight: Dict[Tuple[str, str], float] = {}
         self.closed_trades: deque = deque(maxlen=1000)
         self.dispatch_logs: deque = deque(maxlen=250)
         self.bridge_queues: Dict[str, deque] = {}
@@ -4514,12 +4919,22 @@ class UnifiedStrategyEngine:
 
             c_px, h_px, l_px = float(bar["close"]), float(bar["high"]), float(bar["low"])
             ctx = compute_symbol_context(symbol, bar_ts=b_ts)
+            if ctx:
+                owen_score, safe_haven_ov = OWEN_FEED.get_owen_score(symbol)
+                htf_pack = compute_atlas_htf_and_liqbox(symbol, ctx, owen_score=owen_score)
+                ctx["owen_score"] = owen_score
+                ctx["safe_haven_ov"] = safe_haven_ov
+                ctx["atlas_daily_bias"] = htf_pack["daily_bias"]
+                ctx["htf_pack"] = htf_pack
+            else:
+                owen_score, safe_haven_ov = 0.0, False
+                htf_pack = None
 
             active_keys = [k for k in HUB.open_positions.keys() if k[1] == symbol]
             for k in active_keys:
                 self.manage_position(k[0], symbol, h_px, l_px, c_px, is_bar_close=True, ctx=ctx)
 
-            if not ctx or (b_ts + 60) < m.cooldown_until_ts:
+            if not ctx or not htf_pack or (b_ts + 60) < m.cooldown_until_ts:
                 return
             flat_accounts = [
                 a for a in HUB.accounts
@@ -4531,93 +4946,147 @@ class UnifiedStrategyEngine:
             if not flat_accounts:
                 return
 
-            owen_score, safe_haven_ov = OWEN_FEED.get_owen_score(symbol)
-            htf_pack = compute_atlas_htf_and_liqbox(symbol, ctx)
-            ctx["owen_score"] = owen_score
-            ctx["atlas_daily_bias"] = htf_pack["daily_bias"]
-
+            owen_veto_lim = 1.65 if symbol == "BTCUSD" else 1.45
             sig = None
-            # Priority 1: 5-Rule Consolidation Liquidity Box Sniper
-            if htf_pack["liq_sig"] is not None:
-                ls = htf_pack["liq_sig"]
-                sig = {
-                    "symbol": symbol,
-                    "direction": ls["direction"],
-                    "tf": ls["tf"],
-                    "setup_agent": ls["setup_agent"],
-                    "initiator": "5:LEO",
-                    "orig_agent": ls["setup_agent"],
-                    "playbook": ls["playbook"],
-                    "chosen_from": "PORT5059_LIQ_BOX",
-                    "member_profiles": ["P3_FULL_20YR_NO_HALFCUT"],
-                    "vote_count": 6,
-                    "confirming_count": 12,
-                    "david_twins_wr": 72.0,
-                    "david_twins_pf": 2.8,
-                    "sl_dist": ls["sl_dist"],
-                    "exit_sd": ls["sl_dist"],
-                    "sl_tier": "5RULE_LIQ_BOX",
-                    "max_hold_mins": 360,
-                    "partials_spec": [],
-                    "sr_info": {
-                        "sr1h": 2.2,
-                        "sr_walls": [2.2, 3.2],
-                        "outer_tp_r": round(abs(ls["tp_price"] - c_px) / max(ls["sl_dist"], 1e-6), 2),
-                        "tp_price": ls["tp_price"],
-                    },
-                }
-            # Priority 2: 17:ATLAS 30m Structural PA at 00:00 UTC PDH/PDL/PWH/PWL
-            elif htf_pack["atlas_30m_sig"] is not None:
+
+            # Priority 1 (Exact V1 P3): 17:ATLAS 30m Base-Launch Engulfing at :29 / :59
+            if htf_pack["atlas_30m_sig"] is not None:
                 asig = htf_pack["atlas_30m_sig"]
-                sig = {
-                    "symbol": symbol,
-                    "direction": asig["direction"],
-                    "tf": asig["tf"],
-                    "setup_agent": asig["setup_agent"],
-                    "initiator": "17:ATLAS",
-                    "orig_agent": asig["setup_agent"],
-                    "playbook": asig["playbook"],
-                    "chosen_from": "PORT5059_ATLAS_30M",
-                    "member_profiles": ["P3_FULL_20YR_NO_HALFCUT"],
-                    "vote_count": 5,
-                    "confirming_count": 11,
-                    "david_twins_wr": 70.0,
-                    "david_twins_pf": 2.5,
-                    "sl_dist": asig["sl_dist"],
-                    "exit_sd": asig["sl_dist"],
-                    "sl_tier": "ATLAS_30M_STRUCT",
-                    "max_hold_mins": 360,
-                    "partials_spec": [],
-                    "sr_info": {
-                        "sr1h": 2.0,
-                        "sr_walls": [2.0, 3.0],
-                        "outer_tp_r": round(abs(asig["tp_price"] - c_px) / max(asig["sl_dist"], 1e-6), 2),
-                        "tp_price": asig["tp_price"],
-                    },
-                }
-            # Priority 3: 16-Agent + Frozen DAVID k-NN + 24H L2 Master
-            else:
+                a_long = asig["direction"] == "LONG"
+                atlas_vetoed = False
                 if symbol == "XAUTUSD":
-                    sig = evaluate_gold_signal(ctx)
+                    if (not a_long) and safe_haven_ov:
+                        atlas_vetoed = True
+                else:
+                    if (a_long and owen_score <= -owen_veto_lim) or ((not a_long) and owen_score >= owen_veto_lim):
+                        atlas_vetoed = True
+                if not atlas_vetoed:
+                    sig = {
+                        "symbol": symbol,
+                        "direction": asig["direction"],
+                        "tf": "30m",
+                        "setup_agent": "17:ATLAS",
+                        "initiator": "17:ATLAS",
+                        "orig_agent": "17:ATLAS",
+                        "playbook": asig["playbook"],
+                        "chosen_from": "PORT5059_ATLAS_30M",
+                        "member_profiles": ["P3_FULL_20YR_NO_HALFCUT"],
+                        "vote_count": 5,
+                        "confirming_count": 11,
+                        "david_twins_wr": 70.0,
+                        "david_twins_pf": 2.5,
+                        "sl_dist": asig["sl_dist"],
+                        "exit_sd": asig["sl_dist"],
+                        "sl_tier": "ATLAS_30M_STRUCT",
+                        "is_atlas": True,
+                        "is_liq_box": False,
+                        "liq_target_px": None,
+                        "box_mid_px": None,
+                        "max_hold_mins": 360,
+                        "partials_spec": [],
+                        "sr_info": {
+                            "sr1h": 2.0,
+                            "sr_walls": [2.0, 3.0],
+                            "outer_tp_r": round(abs(asig["tp_price"] - c_px) / max(asig["sl_dist"], 1e-6), 2),
+                            "tp_price": asig["tp_price"],
+                        },
+                    }
+
+            # Priority 2 (Exact V1 P3): Verified 16-Agent + Frozen DAVID k-NN + 24H L2 Desk (enriched with Liq-Box Magnets)
+            if sig is None:
+                cand_desk = None
+                if symbol == "XAUTUSD":
+                    cand_desk = evaluate_gold_signal(ctx)
                 elif symbol == "BTCUSD":
-                    sig = evaluate_btc_signal(ctx)
+                    cand_desk = evaluate_btc_signal(ctx)
                 elif symbol == "ETHUSD":
                     if int(ctx["utc_hr"]) not in (10, 22):
-                        sig = evaluate_eth_signal(ctx)
+                        cand_desk = evaluate_eth_signal(ctx)
 
-            # Apply Port 5059 P3 4:OWEN Macro Veto, 17:ATLAS Overhead/Underfoot Wall Veto & NO Half-Cut
-            if sig:
-                d_sig = sig["direction"]
-                owen_veto_lim = 1.65 if symbol == "BTCUSD" else 1.45
-                if d_sig == "LONG" and owen_score <= -owen_veto_lim and not safe_haven_ov:
-                    sig = None
-                elif d_sig == "SHORT" and owen_score >= owen_veto_lim:
-                    sig = None
-                elif sig["setup_agent"] != "LIQ_BOX_SNIPER":
-                    if d_sig == "LONG" and htf_pack["block_long_wall"]:
-                        sig = None
-                    elif d_sig == "SHORT" and htf_pack["block_short_wall"]:
-                        sig = None
+                if cand_desk is not None:
+                    d_long = cand_desk["direction"] == "LONG"
+                    desk_ok = True
+                    if symbol == "XAUTUSD":
+                        if d_long and htf_pack["active_d_star_bear"] and (htf_pack["active_d_bear_high"] - c_px) <= 12.0:
+                            desk_ok = False
+                        elif (not d_long) and htf_pack["active_d_hammer_bull"] and (c_px - htf_pack["active_d_bull_low"]) <= 12.0:
+                            desk_ok = False
+                    if blocked_by_round_wall(symbol, c_px, d_long):
+                        desk_ok = False
+                    if desk_ok:
+                        ag_n = str(cand_desk.get("setup_agent", ""))
+                        pb_n = str(cand_desk.get("playbook", ""))
+                        if symbol == "XAUTUSD":
+                            is_fast_sc = (cand_desk["tf"] in ("1m", "5m")) and not any(x in ag_n for x in ("JUDAS", "NINA", "MAYA", "2H_SWEEP"))
+                            if is_fast_sc and ((d_long and owen_score <= -owen_veto_lim) or ((not d_long) and owen_score >= owen_veto_lim)):
+                                desk_ok = False
+                            elif (not is_fast_sc) and (not d_long) and safe_haven_ov:
+                                desk_ok = False
+                        elif symbol == "BTCUSD":
+                            is_pb_sw = any(x in (ag_n + " " + pb_n) for x in ("JUDAS", "TRAP", "NINA", "MAYA", "24H_BTC"))
+                            if (not is_pb_sw) and ((d_long and owen_score <= -owen_veto_lim) or ((not d_long) and owen_score >= owen_veto_lim)):
+                                desk_ok = False
+                        else:
+                            is_pb_sw = any(x in (ag_n + " " + pb_n) for x in ("LEO", "NINA", "MAYA", "TRAP", "SWEEP", "ABSORPTION", "CVD"))
+                            if (not is_pb_sw) and ((d_long and owen_score <= -owen_veto_lim) or ((not d_long) and owen_score >= owen_veto_lim)):
+                                desk_ok = False
+                    if desk_ok:
+                        enrich_desk_liq_magnet(symbol, cand_desk, ctx, htf_pack["datr"])
+                        s_m_d = 1.0 if d_long else -1.0
+                        ex_sd_d = float(cand_desk["exit_sd"])
+                        raw_htf = htf_pack["next_htf_res"] if d_long else htf_pack["next_htf_sup"]
+                        min_mult = 4.8 if symbol == "XAUTUSD" else 5.5
+                        fb_mult = 6.5 if symbol == "XAUTUSD" else 8.5
+                        min_tp = c_px + s_m_d * min_mult * ex_sd_d
+                        if (d_long and raw_htf < min_tp) or ((not d_long) and raw_htf > min_tp):
+                            raw_htf = c_px + s_m_d * fb_mult * ex_sd_d
+                        htf_tp_px = front_run_htf_target(symbol, raw_htf, cand_desk["direction"])
+                        cand_desk.setdefault("sr_info", {})["tp_price"] = htf_tp_px
+                        cand_desk["outer_tp_r"] = round(abs(htf_tp_px - c_px) / max(ex_sd_d, 1e-6), 2)
+                        cand_desk["is_atlas"] = False
+                        cand_desk["is_liq_box"] = False
+                        sig = cand_desk
+
+            # Priority 3 (Exact V1 P3): Standalone 5-Rule Consolidation Liquidity-Box Sniper (5m closes, Desk retains priority)
+            if sig is None and htf_pack["liq_sig"] is not None:
+                ls = htf_pack["liq_sig"]
+                l_long = ls["direction"] == "LONG"
+                liq_ok = not blocked_by_round_wall(symbol, c_px, l_long)
+                if symbol == "XAUTUSD" and (not l_long) and safe_haven_ov:
+                    liq_ok = False
+                if (l_long and owen_score <= -owen_veto_lim) or ((not l_long) and owen_score >= owen_veto_lim):
+                    liq_ok = False
+                if liq_ok:
+                    sig = {
+                        "symbol": symbol,
+                        "direction": ls["direction"],
+                        "tf": ls["tf"],
+                        "setup_agent": ls["setup_agent"],
+                        "initiator": "5:LEO",
+                        "orig_agent": ls["setup_agent"],
+                        "playbook": ls["playbook"],
+                        "chosen_from": "PORT5059_LIQ_BOX",
+                        "member_profiles": ["P3_FULL_20YR_NO_HALFCUT"],
+                        "vote_count": 6,
+                        "confirming_count": 12,
+                        "david_twins_wr": 72.0,
+                        "david_twins_pf": 2.8,
+                        "sl_dist": ls["sl_dist"],
+                        "exit_sd": ls["exit_sd"],
+                        "sl_tier": "5RULE_LIQ_BOX",
+                        "is_atlas": False,
+                        "is_liq_box": True,
+                        "liq_target_px": ls.get("liq_target_px"),
+                        "box_mid_px": ls.get("box_mid_px"),
+                        "max_hold_mins": 360,
+                        "partials_spec": [],
+                        "sr_info": {
+                            "sr1h": 2.4,
+                            "sr_walls": [2.4, 3.4],
+                            "outer_tp_r": round(abs(ls["tp_price"] - c_px) / max(ls["exit_sd"], 1e-6), 2),
+                            "tp_price": ls["tp_price"],
+                        },
+                    }
 
             if sig:
                 # Enforce Port 5059 P3 NO Half-Cut (100% Runner Hold) & Front-Run Tick-Exact Outer TP
@@ -4665,192 +5134,208 @@ class UnifiedStrategyEngine:
 
             entry_is_maker = False
             maker_frac = 0.0
-            if is_delta_acct:
-                acct.ensure_leverage(symbol)
-                if acct.is_live_authenticated:
-                    acct.sweep_residual_orders(symbol, sweep_ctx="PRE_ENTRY")
-                res = acct.place_entry_order(symbol, direction, lots, ref_px)
-                if not res.get("success"):
-                    HUB.record_dispatch_log(acct, "OPEN", b_sym, float(lots), False, 0, str(res.get("error", "Unknown")))
-                    HUB.send_telegram_async(
-                        f"⚠️ <b>ORDER REJECTED ({symbol})</b>\nAccount: {acct.label}\nError: {res.get('error', 'Unknown')}",
-                        kind="error",
+            inflight_key = (acct.id, symbol)
+            if is_delta_acct and acct.is_live_authenticated:
+                with HUB.lock:
+                    HUB.opening_inflight[inflight_key] = time.time()
+            try:
+                if is_delta_acct:
+                    acct.ensure_leverage(symbol)
+                    if acct.is_live_authenticated:
+                        acct.sweep_residual_orders(symbol, sweep_ctx="PRE_ENTRY")
+                    res = acct.place_entry_order(symbol, direction, lots, ref_px)
+                    if not res.get("success"):
+                        HUB.record_dispatch_log(acct, "OPEN", b_sym, float(lots), False, 0, str(res.get("error", "Unknown")))
+                        HUB.send_telegram_async(
+                            f"⚠️ <b>ORDER REJECTED ({symbol})</b>\nAccount: {acct.label}\nError: {res.get('error', 'Unknown')}",
+                            kind="error",
+                        )
+                        return
+                    if res.get("partial_entry_lots"):
+                        lots = int(res["partial_entry_lots"])
+                        unit_qty = round(lots * PAIR_SPECS[symbol]["lot_size"], 5)
+                    entry_is_maker = bool(res.get("entry_is_maker", False))
+                    maker_frac = float(res.get("maker_frac", 1.0 if entry_is_maker else 0.0))
+                    fill_raw = (res.get("result") or {}).get("average_fill_price") if isinstance(res.get("result"), dict) else None
+                    fill_px = round(float(fill_raw), 2) if (fill_raw and float(fill_raw) > 0) else round(ref_px, 2)
+                    role_tag = "MAKER" if entry_is_maker else "TAKER"
+                    HUB.record_dispatch_log(
+                        acct, "OPEN", b_sym, float(lots), True, 200 if acct.is_live_authenticated else 0,
+                        f"{'[LIVE]' if acct.is_live_authenticated else '[PAPER]'} DELTA {role_tag} {direction} {lots} @ ${fill_px:.2f}"
                     )
-                    return
-                if res.get("partial_entry_lots"):
-                    lots = int(res["partial_entry_lots"])
-                    unit_qty = round(lots * PAIR_SPECS[symbol]["lot_size"], 5)
-                entry_is_maker = bool(res.get("entry_is_maker", False))
-                maker_frac = float(res.get("maker_frac", 1.0 if entry_is_maker else 0.0))
-                fill_raw = (res.get("result") or {}).get("average_fill_price") if isinstance(res.get("result"), dict) else None
-                fill_px = round(float(fill_raw), 2) if (fill_raw and float(fill_raw) > 0) else round(ref_px, 2)
-                role_tag = "MAKER" if entry_is_maker else "TAKER"
-                HUB.record_dispatch_log(
-                    acct, "OPEN", b_sym, float(lots), True, 200 if acct.is_live_authenticated else 0,
-                    f"{'[LIVE]' if acct.is_live_authenticated else '[PAPER]'} DELTA {role_tag} {direction} {lots} @ ${fill_px:.2f}"
-                )
-            else:
-                tp_dist_open = float(sr_info.get("tp_dist") or 0.0)
-                if sig.get("partials_spec"):
-                    tp_dist_open = round(float(sig["partials_spec"][-1]["r"]) * exit_sd, 2)
-                elif tp_dist_open <= 0 and sr_info.get("tp_price"):
-                    tp_dist_open = round(abs(float(sr_info["tp_price"]) - ref_px), 2)
-                elif tp_dist_open <= 0:
-                    tp_dist_open = round(exit_sd * 2.5, 2)
+                else:
+                    tp_dist_open = float(sr_info.get("tp_dist") or 0.0)
+                    if sig.get("partials_spec"):
+                        tp_dist_open = round(float(sig["partials_spec"][-1]["r"]) * exit_sd, 2)
+                    elif tp_dist_open <= 0 and sr_info.get("tp_price"):
+                        tp_dist_open = round(abs(float(sr_info["tp_price"]) - ref_px), 2)
+                    elif tp_dist_open <= 0:
+                        tp_dist_open = round(exit_sd * 2.5, 2)
 
-                res = acct.dispatch_broker_action(
-                    "OPEN", symbol, direction, float(lots), ref_px, sl_dist, tp_dist_open,
-                    trail_offset=-sl_dist, reason=sig.get("setup_agent", "SIGNAL"),
-                )
-                if acct.is_live_authenticated and not res.get("success"):
-                    return
-                fill_px = round(ref_px, 2)
+                    res = acct.dispatch_broker_action(
+                        "OPEN", symbol, direction, float(lots), ref_px, sl_dist, tp_dist_open,
+                        trail_offset=-sl_dist, reason=sig.get("setup_agent", "SIGNAL"),
+                    )
+                    if acct.is_live_authenticated and not res.get("success"):
+                        return
+                    fill_px = round(ref_px, 2)
 
-            fill_px = round_symbol_tick(symbol, fill_px)
-            if is_delta_acct:
-                init_sl = chart_init_sl
-                tk_sym = float(pcfg.get("tick_size") or 0.01)
-                if acct.is_live_authenticated:
-                    if is_long and init_sl >= fill_px:
-                        init_sl = round_symbol_tick(symbol, fill_px - 2.0 * tk_sym)
-                    elif (not is_long) and init_sl <= fill_px:
-                        init_sl = round_symbol_tick(symbol, fill_px + 2.0 * tk_sym)
-                anchor_px = chart_entry_px
-            else:
-                init_sl = round_symbol_tick(symbol, fill_px - s_mult * sl_dist)
-                anchor_px = fill_px
+                fill_px = round_symbol_tick(symbol, fill_px)
+                if is_delta_acct:
+                    init_sl = chart_init_sl
+                    tk_sym = float(pcfg.get("tick_size") or 0.01)
+                    if acct.is_live_authenticated:
+                        if is_long and init_sl >= fill_px:
+                            init_sl = round_symbol_tick(symbol, fill_px - 2.0 * tk_sym)
+                        elif (not is_long) and init_sl <= fill_px:
+                            init_sl = round_symbol_tick(symbol, fill_px + 2.0 * tk_sym)
+                    anchor_px = chart_entry_px
+                else:
+                    init_sl = round_symbol_tick(symbol, fill_px - s_mult * sl_dist)
+                    anchor_px = fill_px
 
-            # Build partial TP tranches (skip splitting when position is at minimum 1 contract / 0.01 lot)
-            active_partials = []
-            tp_order_ids = []
-            is_mt5 = acct.broker_type == "MT5_API"
-            min_unit = 0.01 if is_mt5 else 1.0
-            can_split = (float(lots) >= 0.02) if is_mt5 else (float(lots) > 1.0)
+                # Build partial TP tranches (skip splitting when position is at minimum 1 contract / 0.01 lot)
+                active_partials = []
+                tp_order_ids = []
+                is_mt5 = acct.broker_type == "MT5_API"
+                min_unit = 0.01 if is_mt5 else 1.0
+                can_split = (float(lots) >= 0.02) if is_mt5 else (float(lots) > 1.0)
 
-            if can_split:
-                rem_alloc = float(lots)
-                for p in sig.get("partials_spec", []):
-                    if is_mt5:
-                        p_lots = round(float(lots) * float(p["frac"]), 2)
-                        max_take = round(max(0.0, rem_alloc - min_unit), 2)
-                        p_lots = min(p_lots, max_take) if rem_alloc > min_unit else 0.0
-                    else:
-                        p_lots = float(int(round(float(lots) * float(p["frac"]))))
-                        p_lots = min(p_lots, max(0.0, rem_alloc - 1.0)) if rem_alloc > 1.0 else 0.0
-                    if p_lots >= min_unit:
-                        rem_alloc = round(rem_alloc - p_lots, 4)
-                        tp_px_i = round_symbol_tick(symbol, anchor_px + s_mult * float(p["r"]) * exit_sd) if is_delta_acct else round(fill_px + s_mult * float(p["r"]) * exit_sd, 2)
-                        oid = acct.place_maker_tp_order(symbol, direction, p_lots, tp_px_i) if is_delta_acct else None
-                        if oid:
-                            tp_order_ids.append(oid)
-                        active_partials.append({
-                            "name": p["name"],
-                            "r": float(p["r"]),
-                            "lots": fmt_qty_json(p_lots),
-                            "px": tp_px_i,
-                            "stop_r": p.get("stop_r"),
-                            "done": False,
-                            "order_id": oid,
-                        })
+                if can_split:
+                    rem_alloc = float(lots)
+                    for p in sig.get("partials_spec", []):
+                        if is_mt5:
+                            p_lots = round(float(lots) * float(p["frac"]), 2)
+                            max_take = round(max(0.0, rem_alloc - min_unit), 2)
+                            p_lots = min(p_lots, max_take) if rem_alloc > min_unit else 0.0
+                        else:
+                            p_lots = float(int(round(float(lots) * float(p["frac"]))))
+                            p_lots = min(p_lots, max(0.0, rem_alloc - 1.0)) if rem_alloc > 1.0 else 0.0
+                        if p_lots >= min_unit:
+                            rem_alloc = round(rem_alloc - p_lots, 4)
+                            tp_px_i = round_symbol_tick(symbol, anchor_px + s_mult * float(p["r"]) * exit_sd) if is_delta_acct else round(fill_px + s_mult * float(p["r"]) * exit_sd, 2)
+                            oid = acct.place_maker_tp_order(symbol, direction, p_lots, tp_px_i) if is_delta_acct else None
+                            if oid:
+                                tp_order_ids.append(oid)
+                            active_partials.append({
+                                "name": p["name"],
+                                "r": float(p["r"]),
+                                "lots": fmt_qty_json(p_lots),
+                                "px": tp_px_i,
+                                "stop_r": p.get("stop_r"),
+                                "done": False,
+                                "order_id": oid,
+                            })
 
-            outer_tp_px = (sig.get("sr_info", {}).get("tp_price") or front_run_htf_target(symbol, anchor_px + s_mult * float(sig["outer_tp_r"]) * exit_sd, direction)) if sig.get("outer_tp_r") else 0.0
-            outer_tp_px = round_symbol_tick(symbol, outer_tp_px) if outer_tp_px > 0 else 0.0
-            tp_display_px = active_partials[0]["px"] if active_partials else (outer_tp_px if outer_tp_px > 0 else (sr_info["tp_price"] if symbol == "XAUTUSD" else 0.0))
-            tp_dist_saved = round(abs(float(tp_display_px) - anchor_px), 2) if tp_display_px else round(exit_sd * 2.5, 2)
+                outer_tp_px = (sig.get("sr_info", {}).get("tp_price") or front_run_htf_target(symbol, anchor_px + s_mult * float(sig["outer_tp_r"]) * exit_sd, direction)) if sig.get("outer_tp_r") else 0.0
+                outer_tp_px = round_symbol_tick(symbol, outer_tp_px) if outer_tp_px > 0 else 0.0
+                tp_display_px = active_partials[0]["px"] if active_partials else (outer_tp_px if outer_tp_px > 0 else (sr_info["tp_price"] if symbol == "XAUTUSD" else 0.0))
+                tp_dist_saved = round(abs(float(tp_display_px) - anchor_px), 2) if tp_display_px else round(exit_sd * 2.5, 2)
 
-            if is_delta_acct and not active_partials and tp_display_px > 0 and (symbol == "XAUTUSD" or outer_tp_px > 0):
-                oid = acct.place_maker_tp_order(symbol, direction, lots, tp_display_px)
-                if oid:
-                    tp_order_ids.append(oid)
+                if is_delta_acct and not active_partials and tp_display_px > 0 and (symbol == "XAUTUSD" or outer_tp_px > 0):
+                    oid = acct.place_maker_tp_order(symbol, direction, lots, tp_display_px)
+                    if oid:
+                        tp_order_ids.append(oid)
 
-            spec = PAIR_SPECS[symbol]
-            in_rate = (maker_frac * spec["maker_fee"]) + ((1.0 - maker_frac) * spec["taker_fee"])
-            fee_be_pts = (((spec["taker_fee"] * 2.0) * DELTA_GST_MULT * chart_entry_px) + (0.04 * sl_dist)) if is_delta_acct else 0.0
-            if is_delta_acct:
-                entry_fee = round(unit_qty * fill_px * in_rate * DELTA_GST_MULT, 4)
-            else:
-                entry_fee = self._est_fee(acct, symbol, float(lots), fill_px, is_maker=entry_is_maker, sides=1)
+                spec = PAIR_SPECS[symbol]
+                in_rate = (maker_frac * spec["maker_fee"]) + ((1.0 - maker_frac) * spec["taker_fee"])
+                fee_be_pts = (((spec["taker_fee"] * 2.0) * DELTA_GST_MULT * chart_entry_px) + (0.04 * sl_dist)) if is_delta_acct else 0.0
+                if is_delta_acct:
+                    entry_fee = round(unit_qty * fill_px * in_rate * DELTA_GST_MULT, 4)
+                else:
+                    entry_fee = self._est_fee(acct, symbol, float(lots), fill_px, is_maker=entry_is_maker, sides=1)
 
-            ent_epoch = int(sig.get("bar_ts") or time.time())
-            pos_obj: Dict[str, Any] = {
-                "id": int(time.time() * 1000) % 1000000,
-                "account_id": acct.id,
-                "account_label": acct.label,
-                "broker_type": acct.broker_type,
-                "broker_symbol": b_sym,
-                "sizing_mode": acct.sizing_mode,
-                "entry_is_maker": entry_is_maker,
-                "maker_frac": maker_frac,
-                "point_value": float(pcfg["point_value"]),
-                "tick_size": float(pcfg["tick_size"]),
-                "symbol": symbol,
-                "direction": direction,
-                "tf": sig["tf"],
-                "setup_agent": sig["setup_agent"],
-                "initiator": sig.get("initiator", sig["setup_agent"]),
-                "orig_agent": sig["orig_agent"],
-                "playbook": sig["playbook"],
-                "chosen_from": sig.get("chosen_from", ""),
-                "member_profiles": list(sig.get("member_profiles", [])),
-                "david_twins_wr": float(sig.get("david_twins_wr", 0.0)),
-                "david_twins_pf": float(sig.get("david_twins_pf", 0.0)),
-                "eth_pre_sl_cut": bool(sig.get("eth_pre_sl_cut", False)),
-                "fast_24h_be": bool(sig.get("fast_24h_be", False)),
-                "pattern_cd_secs": int(sig.get("pattern_cd_secs", 0) or 0),
-                "outer_tp_r": float(sig.get("outer_tp_r", 0.0) or 0.0),
-                "sl_tier": sig["sl_tier"],
-                "chart_entry_price": chart_entry_px if is_delta_acct else fill_px,
-                "entry_price": fill_px,
-                "current_price": fill_px,
-                "init_sl": init_sl,
-                "cur_sl": init_sl,
-                "sl_price": init_sl,
-                "tp_price": tp_display_px,
-                "sl_dist": sl_dist,
-                "tp_dist": tp_dist_saved,
-                "exit_sd": exit_sd,
-                "fee_be_pts": fee_be_pts,
-                "lots": fmt_qty_json(lots),
-                "initial_lots": fmt_qty_json(lots),
-                "unit_qty": unit_qty,
-                "leverage": acct.get_effective_leverage(symbol),
-                "margin_usd": margin_usd,
-                "entry_ts": ent_epoch,
-                "entry_time_ist": fmt_ist_datetime(ent_epoch),
-                "date_ist": fmt_ist_date(ent_epoch),
-                "date_utc": datetime.fromtimestamp(ent_epoch, tz=timezone.utc).strftime("%Y-%m-%d"),
-                "hold_mins": 0,
-                "max_hold_mins": sig["max_hold_mins"],
-                "peak_fav": 0.0,
-                "peak_bar": 0,
-                "stage": 0,
-                "stall_locked": False,
-                "stage_reason": "STOP_LOSS",
-                "sr_partial_done": False,
-                "rev_partial_done": False,
-                "active_partials": active_partials,
-                "realized_gross_usd": 0.0,
-                "realized_fee_usd": 0.0,
-                "partial_tags": [],
-                "fee_usd": round(entry_fee, 2),
-                "unrealized_pnl_usd": 0.0,
-                "r_multiple": 0.0,
-                "sl_order_id": None,
-                "exchange_sl_price": None,
-                "sl_order_lots": lots,
-                "tp_order_ids": tp_order_ids,
-                "sr1h": float(sr_info.get("sr1h", 1.0)),
-                "sr_walls": list(sr_info.get("sr_walls", [])),
-            }
+                ent_epoch = int(sig.get("bar_ts") or time.time())
+                pos_obj: Dict[str, Any] = {
+                    "id": int(time.time() * 1000) % 1000000,
+                    "account_id": acct.id,
+                    "account_label": acct.label,
+                    "broker_type": acct.broker_type,
+                    "broker_symbol": b_sym,
+                    "sizing_mode": acct.sizing_mode,
+                    "entry_is_maker": entry_is_maker,
+                    "maker_frac": maker_frac,
+                    "point_value": float(pcfg["point_value"]),
+                    "tick_size": float(pcfg["tick_size"]),
+                    "symbol": symbol,
+                    "direction": direction,
+                    "tf": sig["tf"],
+                    "setup_agent": sig["setup_agent"],
+                    "initiator": sig.get("initiator", sig["setup_agent"]),
+                    "orig_agent": sig["orig_agent"],
+                    "playbook": sig["playbook"],
+                    "chosen_from": sig.get("chosen_from", ""),
+                    "member_profiles": list(sig.get("member_profiles", [])),
+                    "david_twins_wr": float(sig.get("david_twins_wr", 0.0)),
+                    "david_twins_pf": float(sig.get("david_twins_pf", 0.0)),
+                    "eth_pre_sl_cut": bool(sig.get("eth_pre_sl_cut", False)),
+                    "fast_24h_be": bool(sig.get("fast_24h_be", False)),
+                    "pattern_cd_secs": int(sig.get("pattern_cd_secs", 0) or 0),
+                    "outer_tp_r": float(sig.get("outer_tp_r", 0.0) or 0.0),
+                    "sl_tier": sig["sl_tier"],
+                    "is_atlas": bool(sig.get("is_atlas", sig.get("setup_agent") == "17:ATLAS")),
+                    "is_liq_box": bool(sig.get("is_liq_box", False)),
+                    "liq_target_px": sig.get("liq_target_px"),
+                    "box_mid_px": sig.get("box_mid_px"),
+                    "liq_touched_min": -1,
+                    "box_hugged": False,
+                    "chart_entry_price": chart_entry_px if is_delta_acct else fill_px,
+                    "entry_price": fill_px,
+                    "current_price": fill_px,
+                    "init_sl": init_sl,
+                    "cur_sl": init_sl,
+                    "sl_price": init_sl,
+                    "tp_price": tp_display_px,
+                    "sl_dist": sl_dist,
+                    "tp_dist": tp_dist_saved,
+                    "exit_sd": exit_sd,
+                    "fee_be_pts": fee_be_pts,
+                    "lots": fmt_qty_json(lots),
+                    "initial_lots": fmt_qty_json(lots),
+                    "unit_qty": unit_qty,
+                    "leverage": acct.get_effective_leverage(symbol),
+                    "margin_usd": margin_usd,
+                    "entry_ts": ent_epoch,
+                    "entry_time_ist": fmt_ist_datetime(ent_epoch),
+                    "date_ist": fmt_ist_date(ent_epoch),
+                    "date_utc": datetime.fromtimestamp(ent_epoch, tz=timezone.utc).strftime("%Y-%m-%d"),
+                    "hold_mins": 0,
+                    "max_hold_mins": sig["max_hold_mins"],
+                    "peak_fav": 0.0,
+                    "peak_bar": 0,
+                    "stage": 0,
+                    "stall_locked": False,
+                    "stage_reason": "STOP_LOSS",
+                    "sr_partial_done": False,
+                    "rev_partial_done": False,
+                    "active_partials": active_partials,
+                    "realized_gross_usd": 0.0,
+                    "realized_fee_usd": 0.0,
+                    "partial_tags": [],
+                    "fee_usd": round(entry_fee, 2),
+                    "unrealized_pnl_usd": 0.0,
+                    "r_multiple": 0.0,
+                    "sl_order_id": None,
+                    "exchange_sl_price": None,
+                    "sl_order_lots": lots,
+                    "tp_order_ids": tp_order_ids,
+                    "sr1h": float(sr_info.get("sr1h", 1.0)),
+                    "sr_walls": list(sr_info.get("sr_walls", [])),
+                }
 
-            if is_delta_acct:
-                acct.sync_exchange_sl(symbol, direction, lots, init_sl, pos_obj)
-            else:
-                pos_obj["exchange_sl_price"] = init_sl
+                if is_delta_acct:
+                    acct.sync_exchange_sl(symbol, direction, lots, init_sl, pos_obj)
+                else:
+                    pos_obj["exchange_sl_price"] = init_sl
 
-            with HUB.lock:
-                HUB.open_positions[(acct.id, symbol)] = pos_obj
-                HUB.save_runtime_config()
+                with HUB.lock:
+                    HUB.open_positions[(acct.id, symbol)] = pos_obj
+                    HUB.opening_inflight.pop(inflight_key, None)
+                    HUB.save_runtime_config()
+            finally:
+                if is_delta_acct and acct.is_live_authenticated:
+                    with HUB.lock:
+                        HUB.opening_inflight.pop(inflight_key, None)
 
             print(
                 f"[👑 ENTRY {symbol} -> {acct.broker_type}:{b_sym}] Account={acct.label} | {direction} {lots} Lots @ ${fill_px:.2f} "
@@ -5087,11 +5572,26 @@ class UnifiedStrategyEngine:
                 self.close_position(acct, pos, round(c_px, 2), "FRIDAY_WEEKEND_PROFIT_LOCK", close_ts=c_ts_arg)
                 return
 
-        # 3C. Exact 24H_BTC_TREND_PB_KZ Lifecycle (sim_btc_24h_pattern_trades L124-130: 0.85R->0.35R BE + 1.50R 0.58*peak_fav Trail, NO Stall Lock)
-        is_btc_24h_kz = (symbol == "BTCUSD" and pos.get("setup_agent") == "24H_BTC_TREND_PB_KZ")
+        # 3C. Exact V1 (P3_FULL_20YR_NO_HALFCUT) Unified 3-Asset Lifecycle
+        is_btc_24h_kz = (symbol == "BTCUSD" and ("24H_BTC" in str(pos.get("setup_agent", "")) or pos.get("sl_tier") == "24H_L2_SL_HUNT"))
+        is_atlas = bool(pos.get("is_atlas", pos.get("setup_agent") == "17:ATLAS"))
+        is_liq_box = bool(pos.get("is_liq_box", False))
+        liq_target_px = pos.get("liq_target_px")
+        box_mid_px = pos.get("box_mid_px")
+        has_liq_magnet = liq_target_px is not None and float(liq_target_px or 0.0) > 0.0
+
+        if has_liq_magnet:
+            lt_px = float(liq_target_px)
+            if int(pos.get("liq_touched_min", -1)) < 0 and ((h_px >= lt_px) if is_long else (l_px <= lt_px)):
+                pos["liq_touched_min"] = int(pos["hold_mins"])
 
         sr_walls = pos.get("sr_walls") or []
         sr1h = float(pos.get("sr1h", 1.0))
+
+        trail_ctx = ctx or HUB.markets[symbol].last_ctx
+        htf_p = (trail_ctx.get("htf_pack") if trail_ctx else None) or {}
+        owen_sc = float((trail_ctx or {}).get("owen_score", 0.0))
+        safe_hav = bool((trail_ctx or {}).get("safe_haven_ov", False))
 
         if ctx:
             exit_bmss = ctx["b_mss"] if symbol == "XAUTUSD" else ctx["b_mss_5b"]
@@ -5102,47 +5602,24 @@ class UnifiedStrategyEngine:
             exit_smss = False
             exit_vz = 0.0
 
-        is_mt5 = acct.broker_type == "MT5_API"
-        can_split_dyn = (float(pos["lots"]) >= 0.02) if is_mt5 else (float(pos["lots"]) > 1.0)
+        opp_votes = int(htf_p.get("bear_votes", 0) if is_long else htf_p.get("bull_votes", 0))
+        flow_with_us = bool(htf_p.get("bull_flow_ok", True) if is_long else htf_p.get("bear_flow_ok", True))
+        macro_with_us = (owen_sc >= 0.35) if is_long else (owen_sc <= -0.35 and not (symbol == "XAUTUSD" and safe_hav))
+        macro_flip_against = (owen_sc <= -0.85) if is_long else ((owen_sc >= 0.85) or (symbol == "XAUTUSD" and safe_hav))
+        if macro_flip_against:
+            opp_votes += 1
 
-        # 4. Pillar 1: Chart 1H-6H S/R Wall Rejection TP & S/R-Flip Stop Floor
-        if symbol in ("XAUTUSD", "ETHUSD") and mfe_r >= 1.25:
-            for w in sr_walls:
-                if is_bar_close and ctx and (0.95 * w <= mfe_r <= 1.08 * w) and cur_close_r >= 1.10:
-                    if is_long:
-                        rej = (c_px < ctx["o"] and (ctx["d5"] < 0 or ctx["uw"] >= 1.05 or c_px < ctx["ema9"])) or (
-                            (pos["hold_mins"] - pos["peak_bar"] >= 2) and cur_close_r >= 0.88 * w and (ctx["d5"] < 0 or exit_smss)
-                        )
-                    else:
-                        rej = (c_px > ctx["o"] and (ctx["d5"] > 0 or ctx["lw"] >= 1.05 or c_px > ctx["ema9"])) or (
-                            (pos["hold_mins"] - pos["peak_bar"] >= 2) and cur_close_r >= 0.88 * w and (ctx["d5"] > 0 or exit_bmss)
-                        )
-                    if rej:
-                        if symbol == "XAUTUSD":
-                            self.close_position(acct, pos, round(c_px, 2), "SR_WALL_TP")
-                            return
-                        elif not pos.get("sr_partial_done"):
-                            pos["sr_partial_done"] = True
-                            ns = round_symbol_tick(symbol, chart_e_px + s_mult * max(0.48, cur_close_r * 0.62) * exit_sd)
-                            if (ns > pos["cur_sl"] and ns < c_px) if is_long else (ns < pos["cur_sl"] and ns > c_px):
-                                pos["cur_sl"] = ns
-                                pos["sl_price"] = ns
-                                pos["stage"] = max(pos["stage"], 4)
-                                pos["stage_reason"] = "SR_WALL_RUNNER_FLOOR"
-                                sl_changed = True
-                        break
-                elif mfe_r > 1.08 * w:
-                    flip_mult = 0.86 if symbol == "XAUTUSD" else 0.82
-                    flip_sl = round_symbol_tick(symbol, chart_e_px + s_mult * (w * flip_mult) * exit_sd)
-                    if (flip_sl > pos["cur_sl"] and flip_sl < c_px) if is_long else (flip_sl < pos["cur_sl"] and flip_sl > c_px):
-                        pos["cur_sl"] = flip_sl
-                        pos["sl_price"] = flip_sl
-                        pos["stage"] = 4
-                        pos["stall_locked"] = False
-                        pos["stage_reason"] = "SR_FLIP_FLOOR"
-                        sl_changed = True
+        next_res_v = float(htf_p.get("next_htf_res") or (c_px + 10.0 * exit_sd))
+        next_sup_v = float(htf_p.get("next_htf_sup") or (c_px - 10.0 * exit_sd))
+        htf_room_pts = (next_res_v - c_px) if is_long else (c_px - next_sup_v)
+        htf_room_r = htf_room_pts / max(exit_sd, 1e-6)
+        near_major_wall = (htf_room_pts <= 4.5) if symbol == "XAUTUSD" else (htf_room_pts <= 0.45 * exit_sd)
 
-        # 5. Pillar 2: Proactive Multi-TF Reversal Cuts (Bar Close)
+        liq_touched_m = int(pos.get("liq_touched_min", -1))
+        mins_since_liq = (int(pos["hold_mins"]) - liq_touched_m) if liq_touched_m >= 0 else -1
+        liq_pool_rejecting = False
+        stop_cascade_active = False
+
         if is_bar_close and ctx:
             opp_mss = exit_smss if is_long else exit_bmss
             opp_d5 = (ctx["d5"] < 0) if is_long else (ctx["d5"] > 0)
@@ -5150,164 +5627,343 @@ class UnifiedStrategyEngine:
             ema15_lost = (c_px < ctx["ema15"]) if is_long else (c_px > ctx["ema15"])
             sw20_brk = (c_px < ctx["sl20"]) if is_long else (c_px > ctx["sh20"])
 
-            if symbol == "XAUTUSD":
-                if pos["stage"] == 0 and pos["hold_mins"] >= 6 and (pos["peak_fav"] / sl_dist) <= 0.32 and (-0.86 <= sl_close_r <= -0.68):
-                    if opp_mss and sw20_brk and opp_d5 and exit_vz >= 1.15:
-                        self.close_position(acct, pos, round(c_px, 2), "INSTANT_PRE_SL_CUT")
-                        return
-                if pos["stage"] == 0 and pos.get("sl_tier") != "T2_L2_COUNTERFLOW_SHIELD_085" and pos["hold_mins"] >= 8 and (pos["peak_fav"] / sl_dist) <= 0.18 and (-0.85 <= sl_close_r <= -0.58):
-                    if opp_mss and ema15_lost and opp_d5 and opp_d15:
-                        self.close_position(acct, pos, round(c_px, 2), "INSTANT_PRE_SL_CUT")
-                        return
-                if pos["stage"] == 0 and sr1h <= 0.15 and pos["hold_mins"] >= 5 and mfe_r >= 0.50 and cur_close_r <= -0.25:
-                    if opp_mss and ema15_lost:
-                        self.close_position(acct, pos, round(c_px, 2), "FAILED_SR_BREAK_CUT")
-                        return
-                if pos["hold_mins"] >= 7 and (0.75 <= mfe_r <= 1.75) and cur_close_r >= 0.48 and ((mfe_r - cur_close_r) >= 0.22):
-                    rpos_ext = (ctx["rpos60"] >= 0.85) if is_long else (ctx["rpos60"] <= 0.15)
-                    if opp_mss and opp_d5 and opp_d15 and (ema15_lost or rpos_ext):
-                        self.close_position(acct, pos, round(c_px, 2), "FLOW_REVERSAL_CUT")
-                        return
+            # 4A. Scratch & Flip when an opposing 17:ATLAS 30m launch fires at stage 0
+            at_new = htf_p.get("atlas_30m_sig")
+            min_flip_m = 30 if symbol == "XAUTUSD" else 45
+            max_flip_r = 0.70 if symbol == "XAUTUSD" else 0.45
+            if at_new and at_new.get("direction") != pos["direction"] and pos["stage"] == 0 and pos["hold_mins"] >= min_flip_m and cur_close_r <= max_flip_r:
+                self.close_position(acct, pos, round_symbol_tick(symbol, c_px), "SCRATCH_AND_FLIP", close_ts=c_ts_arg)
+                return
 
-            if symbol == "ETHUSD" and pos.get("eth_pre_sl_cut"):
-                if pos["stage"] == 0 and pos["hold_mins"] >= 5 and mfe_r <= 0.32 and (-0.88 <= cur_close_r <= -0.60):
-                    if opp_mss and sw20_brk and opp_d5 and exit_vz >= 0.90:
-                        self.close_position(acct, pos, round(c_px, 2), "PRE_SL_REV_CUT")
-                        return
-                if pos["stage"] == 0 and sr1h <= 0.20 and pos["hold_mins"] >= 5 and mfe_r >= 0.50 and cur_close_r <= -0.25:
-                    if opp_mss and ema15_lost:
-                        self.close_position(acct, pos, round(c_px, 2), "FAILED_SR_BREAK_CUT")
-                        return
+            # 4B. 5-Rule Liquidity-Pool Progress, Retest-Proof BE, Spike-Bank & Toxic-Coil Scratch
+            if has_liq_magnet:
+                lt_px = float(liq_target_px)
+                liq_dist_pts = max(abs(lt_px - chart_e_px), 4.0 if symbol == "XAUTUSD" else (50.0 if symbol == "BTCUSD" else 3.0))
+                liq_prog = pos["peak_fav"] / liq_dist_pts
+                if symbol == "XAUTUSD" and pos["stage"] < 2 and liq_prog >= 0.76:
+                    be_liq = round_symbol_tick(symbol, chart_e_px + s_mult * 0.48 * exit_sd)
+                    if (be_liq > pos["cur_sl"] and be_liq < c_px) if is_long else (be_liq < pos["cur_sl"] and be_liq > c_px):
+                        pos["cur_sl"] = be_liq
+                        pos["sl_price"] = be_liq
+                        pos["stage"] = 2
+                        pos["stage_reason"] = "LIQ_BOX_RETEST_PROOF_BE"
+                        sl_changed = True
 
-            if symbol in ("XAUTUSD", "ETHUSD"):
-                if pos["tf"] in ("1m", "5m") and pos["stage"] <= 1 and mfe_r >= 0.75 and (0.18 <= cur_close_r <= 0.26):
-                    if opp_mss and opp_d5:
-                        self.close_position(acct, pos, round(c_px, 2), "FAST_REVERSAL_SAVE")
-                        return
-                rev_vz_min = 1.25 if symbol == "XAUTUSD" else 1.20
-                if pos["hold_mins"] >= 10 and mfe_r >= 1.15 and cur_close_r >= 0.45 and ((mfe_r - cur_close_r) >= 0.55):
-                    if opp_mss and opp_d5 and exit_vz >= rev_vz_min:
-                        if symbol == "ETHUSD":
-                            if not pos.get("rev_partial_done"):
-                                pos["rev_partial_done"] = True
-                                ns = round_symbol_tick(symbol, chart_e_px + s_mult * max(0.42, cur_close_r * 0.60) * exit_sd)
-                                if (ns > pos["cur_sl"] and ns < c_px) if is_long else (ns < pos["cur_sl"] and ns > c_px):
-                                    pos["cur_sl"] = ns
-                                    pos["sl_price"] = ns
-                                    pos["stage"] = max(pos["stage"], 4)
-                                    pos["stage_reason"] = "REV_RUNNER_FLOOR"
-                                    sl_changed = True
+                if liq_touched_m >= 0:
+                    tol_beyond = 0.15 if symbol == "XAUTUSD" else (15.0 if symbol == "BTCUSD" else 0.80)
+                    tol_inside = 0.35 if symbol == "XAUTUSD" else (40.0 if symbol == "BTCUSD" else 1.80)
+                    min_htf_casc = 2.8 if symbol == "XAUTUSD" else 1.6
+                    beyond_pool = (c_px >= lt_px - tol_beyond) if is_long else (c_px <= lt_px + tol_beyond)
+                    back_inside = (c_px < lt_px - tol_inside) if is_long else (c_px > lt_px + tol_inside)
+                    if (beyond_pool or htf_room_r >= min_htf_casc) and (flow_with_us or macro_with_us) and opp_votes <= 1:
+                        stop_cascade_active = True
+                    elif mins_since_liq <= 4 and back_inside:
+                        wick_rej = (c_px < ctx["o"] and (ctx["uw"] >= 1.00 or opp_d5)) if is_long else (c_px > ctx["o"] and (ctx["lw"] >= 1.00 or opp_d5))
+                        if symbol == "XAUTUSD":
+                            liq_pool_rejecting = wick_rej or (opp_votes >= 2)
                         else:
-                            self.close_position(acct, pos, round(c_px, 2), "REVERSAL_PROFIT_LOCK")
+                            liq_pool_rejecting = wick_rej and (opp_votes >= 3)
+
+                    if (s_mult * (c_px - lt_px)) >= 0.85 * exit_sd:
+                        ret_buf = 0.42 if symbol == "XAUTUSD" else 0.40
+                        sr_ret_sl = round_symbol_tick(symbol, lt_px - s_mult * (ret_buf * exit_sd))
+                        if (sr_ret_sl > pos["cur_sl"] and sr_ret_sl < c_px) if is_long else (sr_ret_sl < pos["cur_sl"] and sr_ret_sl > c_px):
+                            pos["cur_sl"] = sr_ret_sl
+                            pos["sl_price"] = sr_ret_sl
+                            pos["stage"] = 4
+                            pos["stage_reason"] = "LIQ_BREAK_RETEST_FLOOR"
+                            sl_changed = True
+                else:
+                    tox_wait = 45 if symbol == "XAUTUSD" else 90
+                    if is_liq_box and pos["hold_mins"] >= tox_wait and (-0.42 <= cur_close_r <= 0.12) and box_mid_px is not None:
+                        below_mid = (c_px < float(box_mid_px)) if is_long else (c_px > float(box_mid_px))
+                        tox_trig = (opp_votes >= 3 or macro_flip_against) if symbol == "XAUTUSD" else (opp_votes >= 3 and macro_flip_against)
+                        if below_mid and (not flow_with_us) and tox_trig:
+                            self.close_position(acct, pos, round_symbol_tick(symbol, c_px), "TOXIC_COIL_SCRATCH", close_ts=c_ts_arg)
                             return
 
-        # 6. Pillar 3A: Smart Stall Lock & Fee-Positive Breathing Floor (Strictly Bar Close Only; skipped on 24H_BTC_TREND_PB_KZ)
-        stall_trig = 0.54 if symbol == "XAUTUSD" else 0.65
-        stall_bars = 6 if symbol == "XAUTUSD" else 8
-        stall_lock_r = 0.33 if symbol == "XAUTUSD" else 0.35
-        if (not is_btc_24h_kz) and is_bar_close and ctx and pos["stage"] <= 1 and mfe_r >= stall_trig:
-            stalled = (pos["hold_mins"] - pos["peak_bar"]) >= stall_bars
-            flow_flip = (exit_smss and ctx["d5"] < 0) if is_long else (exit_bmss and ctx["d5"] > 0)
-            ema15_lost = (c_px < ctx["ema15"]) if is_long else (c_px > ctx["ema15"])
-            if flow_flip or (stalled and ema15_lost):
-                lock_dist = max(stall_lock_r * exit_sd, max(0.35, pos.get("fee_be_pts", 0.0)) if symbol == "XAUTUSD" else pos.get("fee_be_pts", 0.0))
-                lock_px = round_symbol_tick(symbol, chart_e_px + s_mult * lock_dist)
-                if (c_px >= lock_px and lock_px > pos["cur_sl"]) if is_long else (c_px <= lock_px and lock_px < pos["cur_sl"]):
-                    pos["cur_sl"] = lock_px
-                    pos["sl_price"] = lock_px
-                    pos["stage"] = max(pos["stage"], 1)
-                    pos["stall_locked"] = True
-                    pos["stage_reason"] = "SMART_STALL_LOCK"
-                    sl_changed = True
-            elif symbol == "XAUTUSD" and stalled and (not ema15_lost) and (not pos.get("stall_locked")):
-                breath_r = min(0.40, max(0.12, mfe_r - 0.52))
-                lock_dist = max(breath_r * exit_sd, max(0.35, pos.get("fee_be_pts", 0.0)))
-                lock_px = round_symbol_tick(symbol, chart_e_px + s_mult * lock_dist)
-                if (c_px >= lock_px and lock_px > pos["cur_sl"]) if is_long else (c_px <= lock_px and lock_px < pos["cur_sl"]):
-                    pos["cur_sl"] = lock_px
-                    pos["sl_price"] = lock_px
-                    pos["stage"] = max(pos["stage"], 1)
-                    pos["stage_reason"] = "CONTINUOUS_RATCHET_TRAIL"
-                    sl_changed = True
+                if liq_pool_rejecting:
+                    bank_ok = (opp_votes >= 2 or macro_flip_against) if symbol == "XAUTUSD" else (opp_votes >= 3 and macro_flip_against)
+                    if bank_ok:
+                        self.close_position(acct, pos, round_symbol_tick(symbol, c_px), "LIQ_POOL_SPIKE_BANK_TP", close_ts=c_ts_arg)
+                        return
 
-        # 7. Pillar 3B: Breakeven Lock (0.85R -> +0.45R on Gold MASTER_24H_ASIA_NY_PEAK; 0.85R -> +0.35R on 24H BTC Pattern)
+            # 4C. S/R Wall Rejection & S/R-Flip Floor
+            wall_rejecting = liq_pool_rejecting
+            broke_past_pool = has_liq_magnet and (liq_touched_m >= 0) and (
+                pos["peak_fav"] >= (abs(float(liq_target_px) - chart_e_px) + 0.25 * exit_sd)
+            )
+            in_retest_grace = broke_past_pool and (0 <= mins_since_liq <= 15) and (not liq_pool_rejecting) and (not macro_flip_against)
+
+            if symbol == "XAUTUSD" and (not has_liq_magnet or liq_touched_m >= 0) and mfe_r >= 1.25:
+                for w in sr_walls:
+                    if (0.95 * w <= mfe_r <= 1.08 * w) and cur_close_r >= 1.10:
+                        rej = (
+                            (c_px < ctx["o"] and (ctx["d5"] < 0 or ctx["uw"] >= 1.05 or c_px < ctx["ema9"]))
+                            or ((pos["hold_mins"] - pos["peak_bar"] >= 2) and cur_close_r >= 0.88 * w and (ctx["d5"] < 0 or exit_smss))
+                        ) if is_long else (
+                            (c_px > ctx["o"] and (ctx["d5"] > 0 or ctx["lw"] >= 1.05 or c_px > ctx["ema9"]))
+                            or ((pos["hold_mins"] - pos["peak_bar"] >= 2) and cur_close_r >= 0.88 * w and (ctx["d5"] > 0 or exit_bmss))
+                        )
+                        if rej:
+                            wall_rejecting = True
+                            break
+                    elif mfe_r > 1.08 * w and not (has_liq_magnet and 0 <= mins_since_liq <= 12):
+                        fl_sl = round_symbol_tick(symbol, chart_e_px + s_mult * (w * 0.86) * exit_sd)
+                        if (fl_sl > pos["cur_sl"] and fl_sl < c_px) if is_long else (fl_sl < pos["cur_sl"] and fl_sl > c_px):
+                            pos["cur_sl"] = fl_sl
+                            pos["sl_price"] = fl_sl
+                            pos["stage"] = 4
+                            pos["stage_reason"] = "SR_FLIP_FLOOR"
+                            sl_changed = True
+                if wall_rejecting and (htf_room_r < 2.4 or opp_votes >= 3 or macro_flip_against):
+                    w_tag = "SR_WALL_MACRO_TP" if macro_flip_against else "SR_WALL_AGENT_TP"
+                    self.close_position(acct, pos, round_symbol_tick(symbol, c_px), w_tag, close_ts=c_ts_arg)
+                    return
+            elif symbol == "ETHUSD" and mfe_r >= 1.25 and (not in_retest_grace):
+                for w in sr_walls:
+                    if mfe_r > 1.08 * w and not ((htf_room_r >= 2.6 or stop_cascade_active) and macro_with_us):
+                        fl_sl = round_symbol_tick(symbol, chart_e_px + s_mult * (w * 0.82) * exit_sd)
+                        if (fl_sl > pos["cur_sl"] and fl_sl < c_px) if is_long else (fl_sl < pos["cur_sl"] and fl_sl > c_px):
+                            pos["cur_sl"] = fl_sl
+                            pos["sl_price"] = fl_sl
+                            pos["stage"] = 4
+                            pos["stage_reason"] = "SR_FLIP_FLOOR"
+                            sl_changed = True
+
+            # 5. Stage 0 Early Loss-Savers & Multi-Agent Macro Reversal Protection
+            if symbol == "XAUTUSD":
+                if not is_atlas:
+                    if pos["stage"] == 0 and pos["hold_mins"] >= 6 and (pos["peak_fav"] / sl_dist) <= 0.32 and (-0.86 <= sl_close_r <= -0.68):
+                        if opp_mss and sw20_brk and opp_d5 and exit_vz >= 1.15:
+                            self.close_position(acct, pos, round_symbol_tick(symbol, c_px), "INSTANT_PRE_SL_CUT", close_ts=c_ts_arg)
+                            return
+                    if (not is_liq_box) and pos["stage"] == 0 and sr1h <= 0.15 and pos["hold_mins"] >= 5 and mfe_r >= 0.50 and cur_close_r <= -0.25 and opp_mss and ema15_lost:
+                        self.close_position(acct, pos, round_symbol_tick(symbol, c_px), "FAILED_SR_BREAK_CUT", close_ts=c_ts_arg)
+                        return
+                    if pos["tf"] in ("1m", "5m") and pos["stage"] <= 1 and mfe_r >= (0.88 if has_liq_magnet else 0.75) and (0.18 <= cur_close_r <= 0.26) and opp_mss and opp_d5:
+                        self.close_position(acct, pos, round_symbol_tick(symbol, c_px), "FAST_REVERSAL_SAVE", close_ts=c_ts_arg)
+                        return
+                if cur_close_r >= 1.20 and near_major_wall and (opp_votes >= 3 or macro_flip_against):
+                    self.close_position(acct, pos, round_symbol_tick(symbol, c_px), "HTF_SR_OWEN_MACRO_TP", close_ts=c_ts_arg)
+                    return
+                if pos["hold_mins"] >= 10 and mfe_r >= 1.20 and cur_close_r >= 0.48 and ((mfe_r - cur_close_r) >= 0.50):
+                    in_g_grace = has_liq_magnet and (0 <= mins_since_liq <= 15) and (not macro_flip_against)
+                    if (not in_g_grace) and opp_mss and opp_d5 and opp_d15 and (htf_room_r < 3.2 or exit_vz >= 1.25 or macro_flip_against):
+                        self.close_position(acct, pos, round_symbol_tick(symbol, c_px), "AGENT_MACRO_PROFIT_LOCK", close_ts=c_ts_arg)
+                        return
+            elif symbol == "BTCUSD":
+                if cur_close_r >= 1.55 and near_major_wall and (opp_votes >= 3 and macro_flip_against):
+                    self.close_position(acct, pos, round_symbol_tick(symbol, c_px), "HTF_SR_OWEN_MACRO_TP", close_ts=c_ts_arg)
+                    return
+            else:
+                if pos.get("eth_pre_sl_cut") and pos["stage"] == 0 and pos["hold_mins"] >= 5 and mfe_r <= 0.32 and (-0.88 <= cur_close_r <= -0.60):
+                    if opp_mss and sw20_brk and opp_d5 and exit_vz >= 0.90:
+                        self.close_position(acct, pos, round_symbol_tick(symbol, c_px), "PRE_SL_REV_CUT", close_ts=c_ts_arg)
+                        return
+                if pos["tf"] in ("1m", "5m") and pos["stage"] <= 1 and mfe_r >= (0.88 if has_liq_magnet else 0.75) and (0.18 <= cur_close_r <= 0.26) and opp_mss and opp_d5:
+                    self.close_position(acct, pos, round_symbol_tick(symbol, c_px), "FAST_REVERSAL_SAVE", close_ts=c_ts_arg)
+                    return
+                if cur_close_r >= 1.55 and near_major_wall and (opp_votes >= 3 and macro_flip_against):
+                    self.close_position(acct, pos, round_symbol_tick(symbol, c_px), "HTF_SR_OWEN_MACRO_TP", close_ts=c_ts_arg)
+                    return
+
+            # 6. Stage 1 Zone-Aware Smart Stall Lock & Gold Breathing Lock (is_atlas exempt on Gold; 10m on Crypto)
+            if (not is_btc_24h_kz) and pos["stage"] <= 1 and not (symbol == "XAUTUSD" and is_atlas):
+                if symbol == "XAUTUSD":
+                    st_trig = 0.72 if has_liq_magnet else 0.54
+                    st_bars = 12 if has_liq_magnet else 6
+                    st_lock_r = 0.33
+                    flow_flip = opp_mss and opp_d5 and (not has_liq_magnet or mfe_r >= 0.85)
+                else:
+                    st_trig = 0.76 if has_liq_magnet else 0.65
+                    st_bars = 13 if has_liq_magnet else (10 if is_atlas else 8)
+                    st_lock_r = 0.35
+                    flow_flip = opp_mss and opp_d5 and (not has_liq_magnet or mfe_r >= 0.90)
+                if mfe_r >= st_trig:
+                    stalled = (pos["hold_mins"] - pos["peak_bar"]) >= st_bars
+                    if flow_flip or (stalled and ema15_lost):
+                        lock_dist = max(st_lock_r * exit_sd, max(0.35, pos.get("fee_be_pts", 0.0)) if symbol == "XAUTUSD" else pos.get("fee_be_pts", 0.0))
+                        lock_px = round_symbol_tick(symbol, chart_e_px + s_mult * lock_dist)
+                        if (c_px >= lock_px and lock_px > pos["cur_sl"]) if is_long else (c_px <= lock_px and lock_px < pos["cur_sl"]):
+                            pos["cur_sl"] = lock_px
+                            pos["sl_price"] = lock_px
+                            pos["stage"] = max(pos["stage"], 1)
+                            pos["stall_locked"] = True
+                            pos["stage_reason"] = "SMART_STALL_LOCK"
+                            sl_changed = True
+                    elif symbol == "XAUTUSD" and (not has_liq_magnet) and stalled and (not ema15_lost) and (not pos.get("stall_locked")):
+                        breath_r = min(0.40, max(0.12, mfe_r - 0.52))
+                        lock_dist = max(breath_r * exit_sd, max(0.35, pos.get("fee_be_pts", 0.0)))
+                        lock_px = round_symbol_tick(symbol, chart_e_px + s_mult * lock_dist)
+                        if (c_px >= lock_px and lock_px > pos["cur_sl"]) if is_long else (c_px <= lock_px and lock_px < pos["cur_sl"]):
+                            pos["cur_sl"] = lock_px
+                            pos["sl_price"] = lock_px
+                            pos["stage"] = max(pos["stage"], 1)
+                            pos["stage_reason"] = "BREATHING_LOCK"
+                            sl_changed = True
+
+        # 7. Stage 2 Breakeven Lock (1.05R -> +0.45R Gold P3; 0.85R -> +0.35R 24H BTC KZ; 1.10R BTC; 1.15R ETH)
         if pos.get("fast_24h_be") or is_btc_24h_kz:
             be_trig, be_lock = 0.85, 0.35
         else:
-            be_trig = 0.85 if symbol == "XAUTUSD" else (1.10 if symbol == "BTCUSD" else 1.15)
+            be_trig = 1.05 if symbol == "XAUTUSD" else (1.10 if symbol == "BTCUSD" else 1.15)
             be_lock = 0.45 if symbol == "XAUTUSD" else (0.40 if symbol == "BTCUSD" else 0.42)
-        if pos["stage"] <= 1 and mfe_r >= be_trig:
+        if pos["stage"] < 2 and mfe_r >= be_trig:
             be_dist = max(be_lock * exit_sd, max(0.35, pos.get("fee_be_pts", 0.0))) if symbol == "XAUTUSD" else (be_lock * exit_sd)
             be_px = round_symbol_tick(symbol, chart_e_px + s_mult * be_dist)
             if (be_px > pos["cur_sl"] and be_px < c_px) if is_long else (be_px < pos["cur_sl"] and be_px > c_px):
                 pos["cur_sl"] = be_px
                 pos["sl_price"] = be_px
-                pos["stage_reason"] = "BREAKEVEN"
+                if not pos.get("stage_reason") or pos.get("stage_reason") in ("STOP_LOSS", "SMART_STALL_LOCK"):
+                    pos["stage_reason"] = "BREAKEVEN_LOCK"
                 sl_changed = True
             pos["stage"] = 2
             pos["stall_locked"] = False
 
-        # 7B. Port 5059 P3 Progressive Exhaustion Locks (BTC PROGRESSIVE_STALL_LOCK & ETH GAP_BRIDGE_LOCK)
-        if is_bar_close and symbol == "BTCUSD" and (0.85 <= mfe_r < 1.35) and pos["hold_mins"] >= 14 and (pos["hold_mins"] - pos["peak_bar"]) >= 8:
-            prog_keep = 0.55 if pos["hold_mins"] >= 22 else 0.50
-            prog_sl = round_symbol_tick("BTCUSD", chart_e_px + s_mult * (prog_keep * pos["peak_fav"]))
-            if (prog_sl > pos["cur_sl"] and prog_sl < c_px) if is_long else (prog_sl < pos["cur_sl"] and prog_sl > c_px):
-                pos["cur_sl"] = prog_sl
-                pos["sl_price"] = prog_sl
-                pos["stage"] = max(pos["stage"], 2)
-                pos["stage_reason"] = "PROGRESSIVE_STALL_LOCK"
-                sl_changed = True
-        elif is_bar_close and symbol == "ETHUSD" and (0.80 <= mfe_r < 1.35) and pos["hold_mins"] >= 10 and (pos["hold_mins"] - pos["peak_bar"]) >= 6:
-            gap_keep = 0.56 if pos["hold_mins"] >= 18 else 0.48
-            gap_sl = round_symbol_tick("ETHUSD", chart_e_px + s_mult * (gap_keep * pos["peak_fav"]))
-            if (gap_sl > pos["cur_sl"] and gap_sl < c_px) if is_long else (gap_sl < pos["cur_sl"] and gap_sl > c_px):
-                pos["cur_sl"] = gap_sl
-                pos["sl_price"] = gap_sl
-                pos["stage"] = max(pos["stage"], 2)
-                pos["stage_reason"] = "GAP_BRIDGE_LOCK"
+        # 7B. Exact V1 P3 Progressive Stall Step-Up (BTC) & Dead-Gap Bridge (ETH)
+        if is_bar_close and ctx:
+            opp_d5_b = (ctx["d5"] < 0) if is_long else (ctx["d5"] > 0)
+            opp_d15_b = (ctx["d15"] < 0) if is_long else (ctx["d15"] > 0)
+            ema15_lost_b = (c_px < ctx["ema15"]) if is_long else (c_px > ctx["ema15"])
+            if symbol == "BTCUSD" and pos["stage"] in (1, 2) and (0.85 <= mfe_r < 1.40) and (pos["hold_mins"] - pos["peak_bar"]) >= 14:
+                if ema15_lost_b and opp_d5_b and opp_d15_b and opp_votes >= 3:
+                    prog_sl = round_symbol_tick("BTCUSD", chart_e_px + s_mult * max(0.42 * exit_sd, 0.50 * mfe_r * exit_sd))
+                    if (prog_sl > pos["cur_sl"] and prog_sl < c_px) if is_long else (prog_sl < pos["cur_sl"] and prog_sl > c_px):
+                        pos["cur_sl"] = prog_sl
+                        pos["sl_price"] = prog_sl
+                        pos["stage_reason"] = "PROGRESSIVE_STALL_LOCK"
+                        sl_changed = True
+            elif symbol == "ETHUSD" and pos["stage"] in (1, 2) and (1.15 <= mfe_r < 1.35) and (pos["hold_mins"] - pos["peak_bar"]) >= 10:
+                if ema15_lost_b and opp_d5_b and opp_d15_b:
+                    gap_sl = round_symbol_tick("ETHUSD", chart_e_px + s_mult * (0.50 * mfe_r * exit_sd))
+                    if (gap_sl > pos["cur_sl"] and gap_sl < c_px) if is_long else (gap_sl < pos["cur_sl"] and gap_sl > c_px):
+                        pos["cur_sl"] = gap_sl
+                        pos["sl_price"] = gap_sl
+                        pos["stage_reason"] = "GAP_BRIDGE_LOCK"
+                        sl_changed = True
+
+        # 8. Exact V1 P3 FULL_HOLD_ADAPTIVE_TRAIL (100% shared chart_e_px across Paper & Live Delta)
+        r_trig = 1.15 if symbol == "XAUTUSD" else ((1.50 if is_btc_24h_kz else 1.40) if symbol == "BTCUSD" else 1.35)
+        if mfe_r >= r_trig:
+            broke_pool_t = has_liq_magnet and (liq_touched_m >= 0) and (
+                pos["peak_fav"] >= (abs(float(liq_target_px) - chart_e_px) + 0.25 * exit_sd)
+            )
+            in_ret_grace_t = (
+                (has_liq_magnet and (0 <= mins_since_liq <= 15) and (not liq_pool_rejecting) and (not macro_flip_against))
+                if symbol == "XAUTUSD"
+                else (broke_pool_t and (0 <= mins_since_liq <= 15) and (not liq_pool_rejecting) and (not macro_flip_against))
+            )
+            in_sr = bool(trail_ctx and ((trail_ctx["rpos60"] >= 0.88) if is_long else (trail_ctx["rpos60"] <= 0.12))) or any(0.92 * w <= mfe_r <= 1.05 * w for w in sr_walls)
+
+            if symbol == "XAUTUSD":
+                if is_atlas:
+                    keep_pct = 0.68 if (near_major_wall or macro_flip_against or mfe_r >= 5.5) else 0.46
+                    cand_sl = chart_e_px + s_mult * max(0.42, mfe_r * keep_pct) * exit_sd
+                    if is_bar_close and htf_p.get("is_m30_close") and float(htf_p.get("sw3_l30_prev", 0.0)) > 0:
+                        sw30_px = (float(htf_p["sw3_l30_prev"]) - 0.80) if is_long else (float(htf_p["sw3_h30_prev"]) + 0.80)
+                        cand_sl = max(cand_sl, sw30_px) if is_long else min(cand_sl, sw30_px)
+                elif in_ret_grace_t:
+                    cand_sl = chart_e_px + s_mult * max(0.48, mfe_r * 0.46) * exit_sd
+                else:
+                    if (htf_room_r >= 3.2 or stop_cascade_active) and (flow_with_us or macro_with_us) and opp_votes <= 1 and not macro_flip_against:
+                        keep_pct = 0.54 if macro_with_us else 0.56
+                    elif near_major_wall or opp_votes >= 2 or macro_flip_against:
+                        keep_pct = 0.74
+                    else:
+                        keep_pct = 0.63
+                    cand_sl = chart_e_px + s_mult * max(0.45, mfe_r * keep_pct) * exit_sd
+                    if trail_ctx and mfe_r >= 1.65 and not ((htf_room_r >= 3.2 or stop_cascade_active) and (flow_with_us or macro_with_us)):
+                        sw_px = (trail_ctx["swing_12_low"] - 0.20 * exit_sd) if is_long else (trail_ctx["swing_12_high"] + 0.20 * exit_sd)
+                        cand_sl = max(cand_sl, sw_px) if is_long else min(cand_sl, sw_px)
+            elif symbol == "BTCUSD":
+                if in_ret_grace_t:
+                    keep_pct = 0.50
+                elif is_btc_24h_kz:
+                    keep_pct = 0.54 if ((macro_with_us or stop_cascade_active) and htf_room_r >= 2.2) else 0.58
+                elif (htf_room_r >= 2.4 or stop_cascade_active) and (flow_with_us or macro_with_us) and opp_votes <= 1 and not macro_flip_against:
+                    keep_pct = 0.49 if (macro_with_us or stop_cascade_active) else 0.52
+                elif near_major_wall or macro_flip_against or in_sr:
+                    keep_pct = 0.65
+                else:
+                    keep_pct = 0.55
+                cand_sl = chart_e_px + s_mult * max(0.40, mfe_r * keep_pct) * exit_sd
+                if (
+                    trail_ctx and mfe_r >= 1.60 and (not is_atlas) and (not is_btc_24h_kz) and (not in_ret_grace_t)
+                    and not ((htf_room_r >= 2.4 or stop_cascade_active) and (macro_with_us or flow_with_us) and mfe_r < 3.4)
+                ):
+                    sw_px = (trail_ctx["swing_20_low"] - 0.18 * exit_sd) if is_long else (trail_ctx["swing_20_high"] + 0.18 * exit_sd)
+                    cand_sl = max(cand_sl, sw_px) if is_long else min(cand_sl, sw_px)
+            else:
+                if in_ret_grace_t:
+                    keep_pct = 0.49
+                elif (htf_room_r >= 2.4 or stop_cascade_active) and (flow_with_us or macro_with_us) and opp_votes <= 1 and not macro_flip_against:
+                    keep_pct = 0.49 if (macro_with_us or stop_cascade_active) else 0.51
+                elif near_major_wall or macro_flip_against or in_sr:
+                    keep_pct = 0.62
+                else:
+                    keep_pct = 0.52
+                cand_sl = chart_e_px + s_mult * max(0.40, mfe_r * keep_pct) * exit_sd
+                if (
+                    trail_ctx and mfe_r >= 1.60 and (not is_atlas) and (not in_ret_grace_t)
+                    and not ((htf_room_r >= 2.6 or stop_cascade_active) and (macro_with_us or flow_with_us) and mfe_r < 3.4)
+                ):
+                    sw_px = (trail_ctx["swing_20_low"] - 0.18 * exit_sd) if is_long else (trail_ctx["swing_20_high"] + 0.18 * exit_sd)
+                    cand_sl = max(cand_sl, sw_px) if is_long else min(cand_sl, sw_px)
+
+            cand_sl = round_symbol_tick(symbol, cand_sl)
+            if (cand_sl > pos["cur_sl"] and cand_sl < c_px) if is_long else (cand_sl < pos["cur_sl"] and cand_sl > c_px):
+                pos["cur_sl"] = cand_sl
+                pos["sl_price"] = cand_sl
+                pos["stage"] = 4
+                pos["stall_locked"] = False
+                pos["stage_reason"] = "FULL_HOLD_ADAPTIVE_TRAIL"
                 sl_changed = True
 
-        # 8. Pillar 3C: Continuous S/R-Aware Ratchet Trailing SL + Swing Floor (or Exact 1.50R 0.58*peak_fav on 24H_BTC_TREND_PB_KZ)
-        if is_btc_24h_kz:
-            if mfe_r >= 1.50:
-                cand_sl = round((chart_e_px + s_mult * (0.58 * pos["peak_fav"])) * 2.0) / 2.0
-                if (cand_sl > pos["cur_sl"] and cand_sl < c_px) if is_long else (cand_sl < pos["cur_sl"] and cand_sl > c_px):
-                    pos["cur_sl"] = cand_sl
-                    pos["sl_price"] = cand_sl
-                    pos["stage"] = 4
-                    pos["stall_locked"] = False
-                    pos["stage_reason"] = "TRAILING_RUNNER"
-                    sl_changed = True
-        else:
-            r_trig = 1.10 if symbol == "XAUTUSD" else (1.40 if symbol == "BTCUSD" else 1.35)
-            if mfe_r >= r_trig:
-                trail_ctx = ctx or HUB.markets[symbol].last_ctx
-                in_sr = bool(trail_ctx and ((trail_ctx["rpos60"] >= 0.88) if is_long else (trail_ctx["rpos60"] <= 0.12))) or any(0.92 * w <= mfe_r <= 1.05 * w for w in sr_walls)
-                if symbol == "XAUTUSD":
-                    keep_pct = 0.72 if in_sr else 0.62
-                    floor_r = 0.45
-                elif symbol == "BTCUSD":
-                    keep_pct = 0.65 if in_sr else 0.55
-                    floor_r = 0.40
-                else:
-                    keep_pct = 0.62 if in_sr else 0.52
-                    floor_r = 0.40
-                ratchet_r = max(floor_r, mfe_r * keep_pct)
-                cand_sl = chart_e_px + s_mult * ratchet_r * exit_sd
-                if trail_ctx and mfe_r >= (1.50 if symbol == "XAUTUSD" else 1.60):
-                    if symbol == "XAUTUSD":
-                        sw_px = (trail_ctx["swing_12_low"] - 0.15 * exit_sd) if is_long else (trail_ctx["swing_12_high"] + 0.15 * exit_sd)
-                    else:
-                        sw_px = (trail_ctx["swing_20_low"] - 0.18 * exit_sd) if is_long else (trail_ctx["swing_20_high"] + 0.18 * exit_sd)
-                    cand_sl = max(cand_sl, sw_px) if is_long else min(cand_sl, sw_px)
-                cand_sl = round_symbol_tick(symbol, cand_sl)
-                if (cand_sl > pos["cur_sl"] and cand_sl < c_px) if is_long else (cand_sl < pos["cur_sl"] and cand_sl > c_px):
-                    pos["cur_sl"] = cand_sl
-                    pos["sl_price"] = cand_sl
-                    pos["stage"] = 4
-                    pos["stall_locked"] = False
-                    pos["stage_reason"] = "CONTINUOUS_RATCHET_TRAIL" if symbol == "XAUTUSD" else "RATCHET_TRAIL"
-                    sl_changed = True
+        # 9. Exact V1 P3 Smart Time Engine (NEVER time-stop winners in profit trend!)
+        if is_bar_close and ctx:
+            htf_backing = bool(htf_p.get("active_d_hammer_bull") or htf_p.get("near_htf_sup")) if is_long else bool(htf_p.get("active_d_star_bear") or htf_p.get("near_htf_res"))
+            sw60_lv = float(htf_p.get("sw60_l") or c_px)
+            sw60_hv = float(htf_p.get("sw60_h") or c_px)
+            if symbol == "XAUTUSD":
+                in_prof = (cur_close_r >= 0.45) or (mfe_r >= 0.95) or (pos["stage"] >= 2)
+                sw_wait = 150 if is_liq_box else 105
+                st_wait = 250 if is_liq_box else 210
+                if (not in_prof) and pos["hold_mins"] >= sw_wait and (-0.30 <= cur_close_r <= 0.25) and (mfe_r < 0.70):
+                    if (not flow_with_us) and (not htf_backing) and (opp_votes >= 2 or macro_flip_against):
+                        self.close_position(acct, pos, round_symbol_tick(symbol, c_px), "SCRATCH_DEAD_SIDEWAYS", close_ts=c_ts_arg)
+                        return
+                    elif (not pos.get("box_hugged")) and (not is_liq_box):
+                        hug_sl = round_symbol_tick(symbol, (sw60_lv - 0.70) if is_long else (sw60_hv + 0.70))
+                        if (hug_sl > pos["cur_sl"] and hug_sl < c_px) if is_long else (hug_sl < pos["cur_sl"] and hug_sl > c_px):
+                            pos["cur_sl"] = hug_sl
+                            pos["sl_price"] = hug_sl
+                            pos["box_hugged"] = True
+                            pos["stage_reason"] = "SIDEWAYS_BOX_HUG_SL"
+                            sl_changed = True
+                if (not in_prof) and pos["hold_mins"] >= st_wait and cur_close_r <= 0.15:
+                    self.close_position(acct, pos, round_symbol_tick(symbol, c_px), "STALE_NON_PROFIT_EXIT", close_ts=c_ts_arg)
+                    return
+            else:
+                in_prof = (cur_close_r >= 0.25) or (mfe_r >= 0.85) or (pos["stage"] >= 1)
+                sw_wait = 300
+                st_wait = 480
+                hug_buf = 35.0 if symbol == "BTCUSD" else 1.50
+                if (not in_prof) and pos["hold_mins"] >= sw_wait and (-0.28 <= cur_close_r <= 0.15) and (mfe_r < 0.65):
+                    if (not flow_with_us) and (not htf_backing) and (opp_votes >= 3 and macro_flip_against):
+                        self.close_position(acct, pos, round_symbol_tick(symbol, c_px), "SCRATCH_DEAD_SIDEWAYS", close_ts=c_ts_arg)
+                        return
+                    elif (not pos.get("box_hugged")) and (not htf_backing) and (not macro_with_us) and (not has_liq_magnet):
+                        hug_sl = round_symbol_tick(symbol, (sw60_lv - hug_buf) if is_long else (sw60_hv + hug_buf))
+                        if (hug_sl > pos["cur_sl"] and hug_sl < c_px) if is_long else (hug_sl < pos["cur_sl"] and hug_sl > c_px):
+                            pos["cur_sl"] = hug_sl
+                            pos["sl_price"] = hug_sl
+                            pos["box_hugged"] = True
+                            pos["stage_reason"] = "SIDEWAYS_BOX_HUG_SL"
+                            sl_changed = True
+                if (not in_prof) and pos["hold_mins"] >= st_wait and cur_close_r <= 0.10:
+                    self.close_position(acct, pos, round_symbol_tick(symbol, c_px), "STALE_NON_PROFIT_EXIT", close_ts=c_ts_arg)
+                    return
 
         if sl_changed:
             if is_delta:
@@ -5320,7 +5976,6 @@ class UnifiedStrategyEngine:
                     reason=pos.get("stage_reason") or "TRAIL_SL",
                 )
             HUB.save_runtime_config()
-            # Send ONE Default-Delta Trailing SL milestone alert (throttled to clean milestones, no back-to-back burst)
             locked_r = round(s_mult * (float(pos["cur_sl"]) - chart_e_px) / max(sl_dist, 1e-6), 2)
             st_reason = str(pos.get("stage_reason") or "TRAIL_SL")
             entry_bucket = int(pos.get("entry_ts", 0) // 60)
@@ -5328,18 +5983,17 @@ class UnifiedStrategyEngine:
             last_alert_ts = float(pos.get("last_trail_alert_ts", 0.0))
             milestone_id = ""
             milestone_title = ""
-            if st_reason == "SMART_STALL_LOCK" and not pos.get("alerted_stall"):
+            if st_reason in ("SMART_STALL_LOCK", "BREATHING_LOCK") and not pos.get("alerted_stall"):
                 pos["alerted_stall"] = True
                 milestone_id = f"STALL_{entry_bucket}"
-                milestone_title = f"TRAILING SL (STALL LOCK · {locked_r:+.2f}R)"
-            elif st_reason in ("BREAKEVEN", "TP1_FLOOR", "TP2_FLOOR") and not pos.get("alerted_be"):
+                milestone_title = f"TRAILING SL ({st_reason} · {locked_r:+.2f}R)"
+            elif st_reason in ("BREAKEVEN", "BREAKEVEN_LOCK", "LIQ_BOX_RETEST_PROOF_BE", "TP1_FLOOR", "TP2_FLOOR") and not pos.get("alerted_be"):
                 pos["alerted_be"] = True
                 milestone_id = f"BE_{entry_bucket}"
                 milestone_title = f"BREAKEVEN LOCKED ({locked_r:+.2f}R)"
             elif pos.get("stage", 0) >= 4:
                 step_half_r = int(math.floor(max(0.0, locked_r) * 2.0))
                 prev_step = int(pos.get("last_trail_alert_step", 0))
-                # Avoid firing a second trail alert 2s after Breakeven unless locked_r jumped by >= +0.40R
                 if step_half_r >= 1 and step_half_r > prev_step and ((time.time() - last_alert_ts) >= 20.0 or (locked_r - last_alert_r) >= 0.40):
                     pos["last_trail_alert_step"] = step_half_r
                     milestone_id = f"RATCHET_{entry_bucket}_{step_half_r}"
@@ -5356,15 +6010,11 @@ class UnifiedStrategyEngine:
                     detail_str=f"${float(pos['cur_sl']):,.2f} ({locked_r:+.2f}R)",
                 )
 
-        # 9. Time Cycle Exit
-        if pos["hold_mins"] >= int(pos.get("max_hold_mins", 270)):
-            self.close_position(acct, pos, round(c_px, 2), f"TIME_{pos.get('max_hold_mins', 270)}M", close_ts=c_ts_arg)
-
     def close_position(self, acct: MultiBrokerAccountClient, pos: Dict[str, Any], exit_px: float, reason: str, is_maker: bool = False, already_flat_on_exchange: bool = False, close_ts: Optional[int] = None):
         symbol = pos["symbol"]
         key = (acct.id, symbol)
         now_ts = int(close_ts) if close_ts is not None else int(time.time())
-        if close_ts is None and (now_ts - pos.get("last_close_attempt_ts", 0) < 4):
+        if (not already_flat_on_exchange) and close_ts is None and (now_ts - pos.get("last_close_attempt_ts", 0) < 4):
             return
         pos["last_close_attempt_ts"] = now_ts
 
@@ -5398,12 +6048,21 @@ class UnifiedStrategyEngine:
         is_long = pos["direction"] == "LONG"
         s_mult = 1.0 if is_long else -1.0
         e_px = float(pos["entry_price"])
+        if acct.broker_type == "MT5_API" and already_flat_on_exchange and pos.get("broker_fill_price"):
+            e_px = float(pos["broker_fill_price"])
         pv = spec["lot_size"] if acct.broker_type == "DELTA" else float(pos.get("point_value", 1.0))
         rem_q = float(pos["lots"]) * pv
 
-        rem_gross = s_mult * (exit_px - e_px) * rem_q
+        mt5_rep_gross = pos.pop("mt5_reported_gross_usd", None)
+        mt5_rep_fee = pos.pop("mt5_reported_fee_usd", None)
+        if mt5_rep_gross is not None and acct.broker_type == "MT5_API":
+            rem_gross = float(mt5_rep_gross)
+        else:
+            rem_gross = s_mult * (exit_px - e_px) * rem_q
         ex_comm = float(pos.pop("exchange_fill_commission", 0.0) or 0.0)
-        if ex_comm > 0 and acct.broker_type == "DELTA":
+        if mt5_rep_fee is not None and acct.broker_type == "MT5_API":
+            rem_fee = max(0.0, float(mt5_rep_fee))
+        elif ex_comm > 0 and acct.broker_type == "DELTA":
             in_leg = self._est_fee(acct, symbol, rem_q, e_px, is_maker=bool(pos.get("entry_is_maker", False)), sides=1)
             rem_fee = round(in_leg + ex_comm, 4)
         else:
@@ -5507,37 +6166,44 @@ class UnifiedStrategyEngine:
 
             fill_queries: List[Tuple[str, int, int, int, str]] = []
             adopt_syms: List[str] = []
+            now_sync = time.time()
             with HUB.lock:
                 for sym in PAIRS:
                     ex_pos = pos_map.get(sym, {"size": 0})
                     sz = int(ex_pos.get("size", 0))
                     ram_pos = HUB.open_positions.get((acct.id, sym))
+                    inflight_ts = HUB.opening_inflight.get((acct.id, sym), 0.0)
+                    is_inflight = (now_sync - inflight_ts) < 25.0
                     if ram_pos is not None:
                         if sz == 0 or (abs(sz) < int(round(float(ram_pos["lots"])))):
                             c_side = "buy" if ram_pos.get("direction") == "SHORT" else "sell"
                             fill_queries.append((sym, sz, int(ram_pos.get("entry_ts", 0)), int(round(float(ram_pos["lots"]))), c_side))
-                    elif sz != 0:
+                    elif sz != 0 and not is_inflight:
                         adopt_syms.append(sym)
 
             adopted_orders_by_sym: Dict[str, List[Dict[str, Any]]] = {}
             for sym in adopt_syms:
                 pid = PAIR_SPECS[sym]["product_id"]
-                ores = acct.request("GET", f"/v2/orders?product_id={pid}&states=open,pending", tag=f"ADOPT_ORD_{sym}")
+                ores = acct.request("GET", f"/v2/orders?product_ids={pid}&states=open,pending", tag=f"ADOPT_ORD_{sym}")
                 if ores.get("success") and isinstance(ores.get("result"), list):
-                    adopted_orders_by_sym[sym] = ores["result"]
+                    adopted_orders_by_sym[sym] = [
+                        o for o in ores["result"]
+                        if isinstance(o, dict) and (int(o.get("product_id") or 0) == pid or str(o.get("product_symbol") or "") == sym)
+                    ]
 
             fills_by_sym: Dict[str, Optional[Dict[str, Any]]] = {}
             for sym, _sz, e_ts, _lots, c_side in fill_queries:
                 fills_by_sym[sym] = acct.fetch_latest_fill(sym, since_ts=e_ts, close_side=c_side)
 
             with HUB.lock:
+                now_adopt = time.time()
                 for sym in PAIRS:
                     ex_pos = pos_map.get(sym, {"size": 0})
                     sz = int(ex_pos.get("size", 0))
                     key = (acct.id, sym)
                     ram_pos = HUB.open_positions.get(key)
                     if ram_pos is None:
-                        if sz != 0:
+                        if sz != 0 and (now_adopt - HUB.opening_inflight.get(key, 0.0)) >= 25.0:
                             spec = PAIR_SPECS[sym]
                             pcfg = acct.get_pair_cfg(sym)
                             dir_ad = "LONG" if sz > 0 else "SHORT"
@@ -6392,10 +7058,28 @@ class UnifiedJournalHTTPHandler(SimpleHTTPRequestHandler):
                 return
             acct.last_bridge_heartbeat_ts = time.time()
             with HUB.lock:
+                cfg_dirty = False
                 if body.get("wallet_balance_usd") is not None:
                     acct.wallet_balance_usd = round(float(body["wallet_balance_usd"]), 2)
                 if body.get("free_margin_usd") is not None:
                     acct.free_margin_usd = round(float(body["free_margin_usd"]), 2)
+                if isinstance(body.get("pair_specs"), dict):
+                    for c_sym, sp_d in body["pair_specs"].items():
+                        if c_sym in PAIRS and isinstance(sp_d, dict):
+                            cur_pc = acct.pair_configs.get(c_sym)
+                            if cur_pc is not None:
+                                new_bsym = sanitize_broker_symbol(sp_d.get("symbol"), cur_pc["symbol"])
+                                new_pv = float(sp_d.get("point_value") or cur_pc["point_value"])
+                                new_tk = float(sp_d.get("tick_size") or cur_pc["tick_size"])
+                                if new_bsym != cur_pc["symbol"] or (new_pv > 0 and abs(new_pv - cur_pc["point_value"]) > 1e-6) or (new_tk > 0 and abs(new_tk - cur_pc["tick_size"]) > 1e-6):
+                                    cur_pc["symbol"] = new_bsym
+                                    if new_pv > 0:
+                                        cur_pc["point_value"] = round(new_pv, 6)
+                                    if new_tk > 0:
+                                        cur_pc["tick_size"] = round(new_tk, 6)
+                                    cfg_dirty = True
+                if cfg_dirty:
+                    HUB.save_runtime_config()
                 rep_sym = _canonicalize_symbol(str(body.get("canonical_symbol") or body.get("symbol") or ""))
                 if rep_sym and (acct.id, rep_sym) in HUB.open_positions:
                     pos = HUB.open_positions[(acct.id, rep_sym)]
@@ -6409,6 +7093,10 @@ class UnifiedJournalHTTPHandler(SimpleHTTPRequestHandler):
                     if body.get("closed") and body.get("close_price"):
                         try:
                             cpx = round(float(body["close_price"]), 2)
+                            if body.get("mt5_profit_usd") is not None:
+                                pos["mt5_reported_gross_usd"] = float(body["mt5_profit_usd"])
+                            if body.get("mt5_fee_usd") is not None:
+                                pos["mt5_reported_fee_usd"] = abs(float(body["mt5_fee_usd"]))
                             ENGINE.close_position(acct, pos, cpx, str(body.get("reason") or "MT5_BROKER_EXIT"), already_flat_on_exchange=True)
                         except Exception:
                             pass
