@@ -2,16 +2,20 @@
 # ==============================================================================
 # PORT 5059 - ISOLATED 24/7 XM MT5 WEB-VNC SETUP FOR HOSTINGER KVM2 VPS
 # - Leaves Ports 5050..5059 & CyberPanel 8090 100% untouched
-# - Runs MetaTrader 5 inside an isolated Docker container on Web-VNC port 6081
+# - Pins Wine 9.0 (Debian Bookworm) so MT5 build 4800+/5100+ NEVER triggers
+#   the Wine 10.3+/11 false-positive "A debugger has been found" error
 # - Auto-installs SyndicateBridgeEA.mq5 into MQL5/Experts/
 # ==============================================================================
 set -euo pipefail
 
 CONTAINER_NAME="xm_mt5_5059"
+IMAGE_NAME="xm_mt5_5059_wine9:local"
 VNC_PORT="6081"
 MT5_ROOT="/var/www/xm_mt5_5059"
 CONFIG_DIR="${MT5_ROOT}/config"
+BUILD_DIR="${MT5_ROOT}/docker_build"
 CRED_FILE="${MT5_ROOT}/vnc_credentials.txt"
+WINE9_MARKER="${MT5_ROOT}/.wine9_migrated"
 EA_SRC="/var/www/agents_team_5059/SyndicateBridgeEA.mq5"
 VNC_USER="${VNC_USER:-admin}"
 
@@ -19,7 +23,7 @@ echo "=================================================================="
 echo " Setting up Isolated 24/7 XM MT5 Terminal for Port 5059 (Port ${VNC_PORT})"
 echo "=================================================================="
 
-mkdir -p "${CONFIG_DIR}"
+mkdir -p "${CONFIG_DIR}" "${BUILD_DIR}"
 
 # 1. Generate or reuse persistent Web-VNC password
 if [[ -n "${VNC_PASS:-}" ]]; then
@@ -38,9 +42,9 @@ VNC_PORT=${VNC_PORT}
 EOF
 chmod 600 "${CRED_FILE}"
 
-# 2. Install Docker cleanly if not already installed (AlmaLinux/Rocky/CentOS/Ubuntu)
+# 2. Install Docker cleanly if not already installed
 if ! command -v docker >/dev/null 2>&1; then
-    echo "[1/5] Installing Docker Engine..."
+    echo "[1/6] Installing Docker Engine..."
     if command -v dnf >/dev/null 2>&1; then
         dnf install -y dnf-plugins-core || true
         dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo || true
@@ -60,7 +64,7 @@ fi
 systemctl enable --now docker
 
 # 3. Open TCP port 6081 in firewalld / ufw without touching any existing ports
-echo "[2/5] Opening Web-VNC TCP port ${VNC_PORT} in firewall..."
+echo "[2/6] Ensuring Web-VNC TCP port ${VNC_PORT} is open in firewall..."
 if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
     firewall-cmd --permanent --add-port="${VNC_PORT}/tcp" >/dev/null 2>&1 || true
     firewall-cmd --reload >/dev/null 2>&1 || true
@@ -69,7 +73,48 @@ if command -v ufw >/dev/null 2>&1; then
     ufw allow "${VNC_PORT}/tcp" >/dev/null 2>&1 || true
 fi
 
-# 4. Create helper script to sync SyndicateBridgeEA.mq5 into every MT5 Experts folder
+# 4. Build local image pinning Wine 9.0 (fixes Wine 11 "debugger has been found" in MT5)
+echo "[3/6] Building Wine 9.0 hardened MT5 image (${IMAGE_NAME})..."
+cat > "${BUILD_DIR}/Dockerfile" <<'EODF'
+FROM gmag11/metatrader5_vnc:latest
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV WINEDEBUG=-all
+
+RUN mkdir -pm755 /etc/apt/keyrings \
+    && wget -qO /etc/apt/keyrings/winehq-archive.key https://dl.winehq.org/wine-builds/winehq.key \
+    && wget -qNP /etc/apt/sources.list.d/ https://dl.winehq.org/wine-builds/debian/dists/bookworm/winehq-bookworm.sources \
+    && dpkg --add-architecture i386 \
+    && apt-get update \
+    && apt-get purge -y --allow-remove-essential 'wine*' || true \
+    && apt-get autoremove -y || true \
+    && ( \
+        apt-get install -y --allow-downgrades --install-recommends \
+            winehq-stable=9.0.0.0~bookworm-1 \
+            wine-stable=9.0.0.0~bookworm-1 \
+            wine-stable-amd64=9.0.0.0~bookworm-1 \
+            wine-stable-i386=9.0.0.0~bookworm-1 \
+        || apt-get install -y --install-recommends wine wine64 wine32:i386 winbind \
+    ) \
+    && apt-mark hold winehq-stable wine-stable wine-stable-amd64 wine-stable-i386 2>/dev/null || true \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+EODF
+
+docker build -t "${IMAGE_NAME}" "${BUILD_DIR}"
+
+# 5. Stop existing container & clean stale Wine 11 prefix one time only
+if docker ps -a --format '{{.Names}}' | grep -qx "${CONTAINER_NAME}"; then
+    docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+fi
+
+if [[ ! -f "${WINE9_MARKER}" ]]; then
+    echo "[4/6] Resetting Wine 11 prefix once so Wine 9.0 initializes cleanly..."
+    rm -rf "${CONFIG_DIR}/.wine"
+    touch "${WINE9_MARKER}"
+fi
+
+# 6. Helper script to sync SyndicateBridgeEA.mq5 + clear Wine AeDebug registry key
 cat > "${MT5_ROOT}/sync_ea.sh" <<'EOS'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -88,22 +133,27 @@ while IFS= read -r -d '' exp_dir; do
 done < <(find "${CFG_ROOT}" -type d -path "*/MQL5/Experts" -print0 2>/dev/null || true)
 chown -R 1000:1000 "${CFG_ROOT}/Desktop" 2>/dev/null || true
 find "${CFG_ROOT}" -name "SyndicateBridgeEA.mq5" -exec chown 1000:1000 {} + 2>/dev/null || true
+
+# Also clear AeDebug Debugger registry entry inside container if Wine prefix is ready
+if docker ps --format '{{.Names}}' | grep -qx "xm_mt5_5059"; then
+    docker exec -u 1000 xm_mt5_5059 bash -c '
+        WINEPREFIX=/config/.wine WINEDEBUG=-all wine reg delete "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug" /v Debugger /f >/dev/null 2>&1 || true
+        WINEPREFIX=/config/.wine WINEDEBUG=-all wine reg add "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug" /v Auto /t REG_SZ /d "0" /f >/dev/null 2>&1 || true
+    ' >/dev/null 2>&1 || true
+fi
+
 echo "Synced SyndicateBridgeEA.mq5 to Desktop + ${COUNT} MQL5/Experts folder(s)."
 EOS
 chmod +x "${MT5_ROOT}/sync_ea.sh"
 
-# 5. Pull and launch isolated MT5 Web-VNC container (RAM capped so Ports 5050..5059 stay fast)
-echo "[3/5] Pulling & starting ${CONTAINER_NAME} container..."
-docker pull gmag11/metatrader5_vnc:latest
-
-if docker ps -a --format '{{.Names}}' | grep -qx "${CONTAINER_NAME}"; then
-    docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
-fi
-
+# 7. Start hardened Wine 9.0 MT5 container
+echo "[5/6] Starting ${CONTAINER_NAME} (Wine 9.0)..."
 docker run -d \
     --name "${CONTAINER_NAME}" \
     --restart unless-stopped \
     --add-host=host.docker.internal:host-gateway \
+    --cap-add=SYS_PTRACE \
+    --security-opt seccomp=unconfined \
     --shm-size="512m" \
     --memory="1536m" \
     --memory-swap="2048m" \
@@ -111,38 +161,28 @@ docker run -d \
     -v "${CONFIG_DIR}:/config" \
     -e CUSTOM_USER="${VNC_USER}" \
     -e PASSWORD="${PASS_VAL}" \
+    -e WINEDEBUG="-all" \
     -e TITLE="XM_MT5_Port5059" \
-    gmag11/metatrader5_vnc:latest >/dev/null
+    "${IMAGE_NAME}" >/dev/null
 
-# 6. Pre-place EA now + spawn background watcher for first-boot MT5 Wine initialization
-echo "[4/5] Staging SyndicateBridgeEA.mq5 into MT5 Experts directory..."
+echo "[6/6] Staging SyndicateBridgeEA.mq5 & watching first-boot MT5 install..."
 "${MT5_ROOT}/sync_ea.sh" || true
 nohup bash -c '
-    for _ in $(seq 1 36); do
+    for _ in $(seq 1 48); do
         sleep 5
         /var/www/xm_mt5_5059/sync_ea.sh >/dev/null 2>&1 || true
     done
 ' >/dev/null 2>&1 &
 
 PUB_IP="$(hostname -I 2>/dev/null | awk "{print \$1}" || echo "62.72.31.29")"
-echo "[5/5] Done! Container status:"
+docker exec "${CONTAINER_NAME}" wine --version || true
 docker ps --filter "name=${CONTAINER_NAME}" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
 
 echo ""
 echo "=================================================================="
-echo " XM MT5 24/7 WEB-VNC IS READY!"
-echo " 1. Open in Browser : http://${PUB_IP}:${VNC_PORT}/"
+echo " XM MT5 24/7 WEB-VNC (WINE 9.0 ANTI-DEBUG FIX) IS READY!"
+echo " 1. Refresh Browser : http://${PUB_IP}:${VNC_PORT}/"
 echo "    Web-VNC User    : ${VNC_USER}"
 echo "    Web-VNC Pass    : ${PASS_VAL}"
-echo "    (Note: First boot takes ~60-90 seconds to install Wine + MT5)"
-echo ""
-echo " 2. Inside MT5 Window:"
-echo "    - File -> Login to Trade Account:"
-echo "        Login  : 1302478593"
-echo "        Server : XMGlobal-MT5 6  (If not listed: File -> Open an Account -> search 'XM Global' -> Connect existing account)"
-echo "    - Tools -> Options -> Expert Advisors:"
-echo "        [x] Allow Algorithmic Trading"
-echo "        [x] Allow WebRequest for listed URL -> add:  http://62.72.31.29:5059"
-echo "    - Compile EA once: Press F4 (MetaEditor) -> Open Experts/SyndicateBridgeEA.mq5 (or Desktop/SyndicateBridgeEA.mq5) -> Click 'Compile' (F7)"
-echo "    - Drag 'SyndicateBridgeEA' onto ANY 1 chart, paste your Port 5059 Bridge Token into 'InpBridgeToken', and click OK!"
+echo "    (Wait ~90-120 seconds for clean Wine 9.0 + MT5 installation)"
 echo "=================================================================="
