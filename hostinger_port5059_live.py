@@ -1693,20 +1693,28 @@ class MultiBrokerAccountClient:
         self.cancel_known_bracket_orders(symbol, pos_state)
         self.sweep_residual_orders(symbol)
 
-    def fetch_latest_fill(self, symbol: str, since_ts: int, close_side: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    def fetch_latest_fill(self, symbol: str, since_ts: int, close_side: Optional[str] = None, ref_px: float = 0.0) -> Optional[Dict[str, Any]]:
         """Query /v2/fills for the latest realized execution price, commission, side & order metadata."""
         if self.broker_type != "DELTA" or not self.is_live_authenticated:
             return None
         pid = PAIR_SPECS[symbol]["product_id"]
-        res = self.request("GET", f"/v2/fills?product_id={pid}&page_size=10", tag=f"FILLS_{symbol}")
+        res = self.request("GET", f"/v2/fills?product_ids={pid}&page_size=20", tag=f"FILLS_{symbol}")
         if not res.get("success"):
             return None
         fills = res.get("result") or []
         best_fill = None
         best_ts = -1
         want_side = str(close_side or "").strip().lower()
+        hub = globals().get("HUB")
+        mkt_ref = float(ref_px or (hub.markets[symbol].last_price if (hub and symbol in hub.markets) else 0.0) or 0.0)
         for f in fills:
             if not isinstance(f, dict):
+                continue
+            f_pid = int(f.get("product_id") or 0)
+            f_sym = str(f.get("product_symbol") or "").strip().upper()
+            if (f_pid and f_pid != pid) or (f_sym and f_sym != symbol):
+                continue
+            if not f_pid and not f_sym:
                 continue
             f_side = str(f.get("side") or "").strip().lower()
             if want_side and f_side and f_side != want_side:
@@ -1728,6 +1736,8 @@ class MultiBrokerAccountClient:
             except Exception:
                 px = 0.0
             if px <= 0:
+                continue
+            if mkt_ref > 0 and (px < 0.35 * mkt_ref or px > 2.85 * mkt_ref):
                 continue
             if f_ts >= best_ts:
                 best_ts = f_ts
@@ -2579,6 +2589,30 @@ class UnifiedFloorHub:
                         aid = str(t.get("account_id") or def_id)
                         sym = str(t.get("symbol") or "")
                         jv = int(t.get("journal_v") or 0)
+                        if t.get("broker_type", "DELTA") == "DELTA" and sym in PAIR_SPECS:
+                            e_px_chk = float(t.get("entry_price") or 0.0)
+                            x_px_chk = float(t.get("exit_price") or 0.0)
+                            sl_px_chk = float(t.get("sl_price") or 0.0)
+                            if e_px_chk > 0 and x_px_chk > 0 and sl_px_chk > 0 and (x_px_chk > e_px_chk * 2.5 or x_px_chk < e_px_chk * 0.40):
+                                spec_c = PAIR_SPECS[sym]
+                                pv_c = float(spec_c["lot_size"])
+                                qty_c = float(t.get("lots") or 0.0) * pv_c
+                                s_m_c = 1.0 if str(t.get("direction") or "LONG") == "LONG" else -1.0
+                                in_mk_c = maker_accts.get(aid, True)
+                                in_r_c = spec_c["maker_fee"] if in_mk_c else spec_c["taker_fee"]
+                                rep_px = round(sl_px_chk, 2)
+                                rep_gross = round(s_m_c * (rep_px - e_px_chk) * qty_c, 2)
+                                rep_fee = round((qty_c * e_px_chk * in_r_c + qty_c * rep_px * spec_c["taker_fee"]) * DELTA_GST_MULT, 2)
+                                sl_d_c = max(abs(e_px_chk - sl_px_chk), 1e-6)
+                                t["exit_price"] = rep_px
+                                t["gross_pnl_usd"] = rep_gross
+                                t["fee_usd"] = rep_fee
+                                t["net_pnl_usd"] = round(rep_gross - rep_fee, 2)
+                                t["r_multiple"] = round((s_m_c * (rep_px - e_px_chk)) / sl_d_c, 2)
+                                if str(t.get("exit_reason") or "") == "EXCHANGE_UNEXPECTED_FLAT":
+                                    t["exit_reason"] = "STOP_LOSS"
+                                migrated_v6 = True
+                                print(f"[JOURNAL SELF-HEAL] Repaired cross-symbol exit price on {sym} trade #{idx} -> ${rep_px:.2f} (Net=${t['net_pnl_usd']:+.2f})")
                         if jv < 6 and t.get("broker_type", "DELTA") == "DELTA" and sym in PAIR_SPECS and aid in paper_delta_ids:
                             spec = PAIR_SPECS[sym]
                             qty_u = float(t.get("lots") or 0.0) * float(spec["lot_size"])
@@ -6164,7 +6198,7 @@ class UnifiedStrategyEngine:
             if pos_map is None:
                 continue
 
-            fill_queries: List[Tuple[str, int, int, int, str]] = []
+            fill_queries: List[Tuple[str, int, int, int, str, float]] = []
             adopt_syms: List[str] = []
             now_sync = time.time()
             with HUB.lock:
@@ -6177,7 +6211,7 @@ class UnifiedStrategyEngine:
                     if ram_pos is not None:
                         if sz == 0 or (abs(sz) < int(round(float(ram_pos["lots"])))):
                             c_side = "buy" if ram_pos.get("direction") == "SHORT" else "sell"
-                            fill_queries.append((sym, sz, int(ram_pos.get("entry_ts", 0)), int(round(float(ram_pos["lots"]))), c_side))
+                            fill_queries.append((sym, sz, int(ram_pos.get("entry_ts", 0)), int(round(float(ram_pos["lots"]))), c_side, float(ram_pos.get("entry_price") or 0.0)))
                     elif sz != 0 and not is_inflight:
                         adopt_syms.append(sym)
 
@@ -6192,8 +6226,12 @@ class UnifiedStrategyEngine:
                     ]
 
             fills_by_sym: Dict[str, Optional[Dict[str, Any]]] = {}
-            for sym, _sz, e_ts, _lots, c_side in fill_queries:
-                fills_by_sym[sym] = acct.fetch_latest_fill(sym, since_ts=e_ts, close_side=c_side)
+            for sym, sz_q, e_ts, _lots, c_side, e_px_q in fill_queries:
+                f_res = acct.fetch_latest_fill(sym, since_ts=e_ts, close_side=c_side, ref_px=e_px_q)
+                if f_res is None and sz_q == 0:
+                    time.sleep(0.35)
+                    f_res = acct.fetch_latest_fill(sym, since_ts=e_ts, close_side=c_side, ref_px=e_px_q)
+                fills_by_sym[sym] = f_res
 
             with HUB.lock:
                 now_adopt = time.time()
